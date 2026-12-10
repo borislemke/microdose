@@ -1,0 +1,18 @@
+{
+  "name": "microdose-benchmarks",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@fastify/etag": "^6.2.2",
+    "@hono/node-server": "^2.1.11",
+    "@koa/router": "^15.7.1",
+    "elysia": "^1.4.32",
+    "etag": "^2.0.0",
+    "express": "^5.3.0",
+    "fastify": "^5.12.8",
+    "fresh": "^3.0.0",
+    "hono": "^5.0.0",
+    "koa": "^3.3.0",
+    "negotiator": "^1.1.0"
+  }
+}

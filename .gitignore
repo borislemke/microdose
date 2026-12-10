@@ -1,13 +1,21 @@
-# See http://help.github.com/ignore-files/ for more about ignoring files.
-
-# compiled output
+# Compiled output & packages
 .tmp
 build
 tsc-out
 dist
+dist-test
+*.tgz
 
-# dependencies
+# Dependencies
 node_modules
+benchmark/node_modules
+
+# Benchmark compiled & raw results
+benchmark/dist
+benchmark/results/*.json
+
+# Legacy binary Bun lockfile (text bun.lock is tracked)
+bun.lockb
 
 # IDEs and editors
 .idea
@@ -17,15 +25,13 @@ node_modules
 *.launch
 .settings/
 *.sublime-workspace
-
-# IDE - VSCode
 .vscode/*
 !.vscode/settings.json
 !.vscode/tasks.json
 !.vscode/launch.json
 !.vscode/extensions.json
 
-# misc
+# Misc
 connect.lock
 coverage
 .nyc_output
@@ -34,6 +40,6 @@ testem.log
 typings
 .cache
 
-# System Files
+# System files
 .DS_Store
 Thumbs.db

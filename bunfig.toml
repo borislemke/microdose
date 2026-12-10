@@ -1,0 +1,7 @@
+[test]
+coverageSkipTestFiles = true
+coverageReporter = ["text", "lcov"]
+coverageDir = "coverage"
+# Aggregate >= 85% line & function thresholds are enforced via scripts/check-lcov-threshold.mjs
+# because Bun's coverageThreshold evaluates per-file, and src/compiler.ts + src/decorators.ts
+# intentionally include Node-only Symbol.metadata fallbacks (covered at 97%+ on Node CI).

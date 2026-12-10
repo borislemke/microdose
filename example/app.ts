@@ -1,22 +1,12 @@
-import { uMethod, uRequest, uResponse, uRouter } from '../src'
-import * as bodyParser from 'body-parser'
-import { UsersRoute } from './users'
+import { type Context, Get, Router, Use, xPoweredBy } from '../src/index.js'
+import { BooksRouter } from './books.js'
+import { UsersRouter } from './users.js'
 
-@uRouter({
-  children: [UsersRoute],
-  middleware: [
-    bodyParser.json()
-  ]
-})
-export class App {
-
-  @uMethod.get()
-  helloWorld (req: uRequest, res: uResponse) {
-    res.send('Hello world!')
-  }
-
-  @uMethod.get('/*')
-  notFound (req: uRequest, res: uResponse) {
-    res.send('Any are you okay?')
+@Use(xPoweredBy('microdose'))
+@Router('/', [UsersRouter, BooksRouter])
+export class AppRouter {
+  @Get('/')
+  hello(ctx: Context) {
+    return ctx.html('Hello world!')
   }
 }

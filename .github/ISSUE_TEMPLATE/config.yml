@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Report
+    url: https://github.com/borislemke/microdose/security/advisories/new
+    about: Privately report a security vulnerability instead of opening a public issue.
+  - name: API Reference & Architecture Docs
+    url: https://github.com/borislemke/microdose/blob/HEAD/docs/api.md
+    about: Browse the full API reference, architecture guide, and v2 migration guide.
+  - name: Fair Dual-Runtime Benchmarks
+    url: https://github.com/borislemke/microdose/blob/HEAD/BENCHMARK.md
+    about: Review benchmark methodology, pinned versions, and parity-verified results.

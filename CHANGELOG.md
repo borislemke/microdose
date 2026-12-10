@@ -6,6 +6,35 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-10
+
+Production-ready, zero-dependency, contract-first microservice expansion — 100% additive and backwards-compatible with `v2.0.0`.
+
+### Added
+
+- **Production Microservice Facade (`createService` / `serveService`)**:
+  - Built-in Kubernetes probes: `/healthz` (non-blocking liveness), `/startupz` (`503` → `200` after `onStart`), and `/readyz` (parallel cached dependency checks with in-flight deduplication and automatic `503 draining` flip on shutdown).
+  - Coordinated `SIGTERM` / `SIGINT` graceful shutdown (`readyz → 503` → `preStopDelayMs` → HTTP drain → reverse-order `onShutdown` hooks → clean signal listener teardown).
+  - Multi-router array support (`routes: [RouterA, RouterB]`) and automatic `/openapi.json` mounting from `contracts`.
+- **Contract-First Vertical Slice (Zero Codegen, Standard Schema v1)**:
+  - `defineContract(prefix, operations)` + `route.{get,post,put,patch,delete,head,options}` compatible with Zod, Valibot, ArkType, Yup, Typia, and custom Standard Schema v1 validators.
+  - `@Router(contract)` and Stage 3 `@Handle(op, { validateResponse })` decorator with compile-time `ContextOf<Op>` / `ResponseOf<Op>` enforcement and exhaustive `422` RFC 9457 validation.
+  - Browser/edge-safe `microdose/client` subpath (`createClient`, `ServiceClientError`, zero `node:*` imports, zero `Buffer` references) with automatic W3C `traceparent` child-span forwarding, per-call timeouts, exponential-backoff jitter retries honoring `Retry-After`, and RFC 9457 decoding.
+  - Browser/edge-safe `microdose/openapi` subpath (`generateOpenApi`) generating OpenAPI 3.1.0 documents via `StandardJSONSchemaV1` (`draft-2020-12`).
+- **Observability & RFC 9457 Problem Details**:
+  - Strict W3C Trace Context (`traceparent`/`tracestate`) + `AsyncLocalStorage` (`traceContext`, `getTraceContext`, `runWithTraceContext`, `parseTraceparent`).
+  - Zero-dependency NDJSON structured logger (`createLogger`, `requestLogger`) with automatic trace correlation, secret redaction, circular/BigInt/Error serialization, and pluggable sink.
+  - RFC 9457 `application/problem+json` support (`problemErrorHandler`, `problemDetails`, `toProblemDetails`, `sendProblem`, `ctx.problem()`) and extended `HttpError` factories (`conflict`, `payloadTooLarge`, `unprocessableContent`, `validationError`, `tooManyRequests`, `serviceUnavailable`, `gatewayTimeout`).
+- **Server Hardening & Graceful Drain**:
+  - Graceful `server.close({ force?, timeoutMs? })` and `server.inFlight` tracking on both Bun and Node.
+  - Bounded request body limits (`maxBodyBytes` → `413` across `Content-Length`, chunked transfer encoding, and `app.fetch()`), Node Slowloris hardening (`headersTimeoutMs`, `requestTimeoutMs`, `keepAliveTimeoutMs`, `maxRequestsPerSocket`), Bun `idleTimeoutSec`.
+  - Lazy `ctx.signal: AbortSignal` (linked to client disconnects and `timeout()` middleware) and cached `ctx.rawBody()` (allowing `webhookHmac()`, `idempotency()`, `bodyLimit()`, and `ctx.json()` to share a single read).
+- **Resilience & Security Middleware (`microdose/middleware`)**:
+  - `bodyLimit`, `timeout`, `cors` (with automatic `OPTIONS` preflight route synthesis), `rateLimit` (`RateLimitStore` + bounded `MemoryRateLimitStore`), `idempotency` (`IdempotencyStore` + bounded `MemoryIdempotencyStore` + SHA-256 body fingerprint + `409` protection), `webhookHmac` (constant-time raw-body HMAC with key rotation and replay-window timestamp validation), and `problemDetails`.
+- **Subpath Exports & Examples**:
+  - Added conditional ESM exports: `microdose`, `microdose/client`, `microdose/openapi`, and `microdose/middleware`.
+  - Added runnable two-service example in `example/microservice/` and production guide in `docs/microservices.md`.
+
 ## [2.0.0] - 2026-12-10
 
 Complete ground-up rewrite of `microdose` for modern TypeScript, **Bun 1.3+**, and **Node 22+**.
@@ -86,7 +115,8 @@ Complete ground-up rewrite of `microdose` for modern TypeScript, **Bun 1.3+**, a
 
 - Initial MIT-licensed TypeScript HTTP micro-framework for Node.js with decorator routing and `parseurl` integration (`815ee8e`, `14dbc02`).
 
-[Unreleased]: https://github.com/borislemke/microdose/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/borislemke/microdose/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/borislemke/microdose/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/borislemke/microdose/compare/3938907...v2
 [0.8.1]: https://github.com/borislemke/microdose/commit/a0d03fd
 [0.8.0]: https://github.com/borislemke/microdose/commit/a059b01

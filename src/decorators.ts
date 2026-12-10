@@ -1,3 +1,12 @@
+import type { Payload } from './context.js'
+import {
+  type AnyContract,
+  type AnyContractOperation,
+  type ContextOf,
+  type HandlerReturnOf,
+  isContract,
+  isContractOperation,
+} from './contract.js'
 import {
   type AnyMethod,
   CLASS_MIDDLEWARE,
@@ -18,6 +27,10 @@ export interface RouterOptions {
   prefix?: string
   children?: readonly RouterConstructor[]
   use?: readonly Middleware[]
+}
+
+export interface HandleOptions {
+  readonly validateResponse?: boolean
 }
 
 let routerEpoch = 0
@@ -67,16 +80,23 @@ function collectPrototypeChain(ctor: RouterConstructor): object[] {
 }
 
 export function Router(
-  prefixOrOptions?: string | RouterOptions,
-  children?: readonly RouterConstructor[],
+  prefixOrOptions?: string | RouterOptions | AnyContract,
+  childrenOrOptions?: readonly RouterConstructor[] | Omit<RouterOptions, 'prefix'>,
 ) {
-  const normalized: RouterOptions =
-    typeof prefixOrOptions === 'string'
-      ? {
-          prefix: prefixOrOptions,
-          ...(children !== undefined ? { children } : {}),
-        }
-      : (prefixOrOptions ?? {})
+  let normalized: RouterOptions
+  if (typeof prefixOrOptions === 'string') {
+    const extra = Array.isArray(childrenOrOptions)
+      ? { children: childrenOrOptions }
+      : (childrenOrOptions ?? {})
+    normalized = { prefix: prefixOrOptions, ...extra }
+  } else if (isContract(prefixOrOptions)) {
+    const extra = Array.isArray(childrenOrOptions)
+      ? { children: childrenOrOptions }
+      : (childrenOrOptions ?? {})
+    normalized = { prefix: prefixOrOptions.prefix, ...extra }
+  } else {
+    normalized = prefixOrOptions ?? {}
+  }
 
   return <T extends RouterConstructor>(value: T, context: ClassDecoratorContext<T>): void => {
     if (context.kind !== 'class') {
@@ -161,6 +181,50 @@ export function Router(
   }
 }
 
+interface MethodDecoratorContextLike {
+  readonly name: string | symbol
+  readonly metadata: DecoratorMetadata | undefined
+  addInitializer(initializer: (this: unknown) => void): void
+}
+
+function registerMethodRoute(
+  fn: AnyMethod,
+  context: MethodDecoratorContextLike,
+  route: RouteMeta,
+): void {
+  let list = METHOD_ROUTES.get(fn)
+  if (!list) {
+    list = []
+    METHOD_ROUTES.set(fn, list)
+  }
+  // Outer decorators run after inner decorators; unshift preserves top-to-bottom order on a method.
+  list.unshift(route)
+
+  const metaObj = context.metadata as MetadataBag | undefined
+  if (metaObj && typeof metaObj === 'object') {
+    const ownRoutes = getOwnMetaMap<RouteMeta[]>(metaObj, META_OWN_ROUTES)
+    let ownList = ownRoutes.get(context.name)
+    if (!ownList) {
+      ownList = []
+      ownRoutes.set(context.name, ownList)
+    }
+    ownList.unshift(route)
+  } else {
+    // When Symbol.metadata is absent (tsc-lowered Node), use per-class addInitializer
+    // so routes survive wrapping Stage 3 method decorators and subclass overrides.
+    const epoch = routerEpoch
+    context.addInitializer(function () {
+      const collector = getOrCreateInstanceCollector(this as object)
+      let entries = collector.routesByKey.get(context.name)
+      if (!entries) {
+        entries = []
+        collector.routesByKey.set(context.name, entries)
+      }
+      entries.push({ fn, epoch, route })
+    })
+  }
+}
+
 function createMethodDecorator(method: HttpMethod, decoratorName: string) {
   return (path = '/') => {
     return <This, Args extends unknown[], Return>(
@@ -170,40 +234,49 @@ function createMethodDecorator(method: HttpMethod, decoratorName: string) {
       if (context.kind !== 'method') {
         throw new TypeError(`@${decoratorName} can only decorate methods`)
       }
-      const fn = value as unknown as AnyMethod
-      const route: RouteMeta = { method, path, propertyKey: context.name }
-      let list = METHOD_ROUTES.get(fn)
-      if (!list) {
-        list = []
-        METHOD_ROUTES.set(fn, list)
-      }
-      // Outer decorators run after inner decorators; unshift preserves top-to-bottom order on a method.
-      list.unshift(route)
-
-      const metaObj = context.metadata as MetadataBag | undefined
-      if (metaObj && typeof metaObj === 'object') {
-        const ownRoutes = getOwnMetaMap<RouteMeta[]>(metaObj, META_OWN_ROUTES)
-        let ownList = ownRoutes.get(context.name)
-        if (!ownList) {
-          ownList = []
-          ownRoutes.set(context.name, ownList)
-        }
-        ownList.unshift(route)
-      } else {
-        // When Symbol.metadata is absent (tsc-lowered Node), use per-class addInitializer
-        // so routes survive wrapping Stage 3 method decorators and subclass overrides.
-        const epoch = routerEpoch
-        context.addInitializer(function () {
-          const collector = getOrCreateInstanceCollector(this as object)
-          let entries = collector.routesByKey.get(context.name)
-          if (!entries) {
-            entries = []
-            collector.routesByKey.set(context.name, entries)
-          }
-          entries.push({ fn, epoch, route })
-        })
-      }
+      registerMethodRoute(
+        value as unknown as AnyMethod,
+        context as unknown as MethodDecoratorContextLike,
+        {
+          method,
+          path,
+          propertyKey: context.name,
+        },
+      )
     }
+  }
+}
+
+export function Handle<TOp extends AnyContractOperation>(operation: TOp, options?: HandleOptions) {
+  if (!isContractOperation(operation)) {
+    throw new TypeError('@Handle requires a contract operation created with route.<method>()')
+  }
+  const validateResponse = options?.validateResponse ?? false
+
+  return <
+    This,
+    Ret extends
+      | HandlerReturnOf<TOp>
+      | Payload
+      | Response
+      | Promise<HandlerReturnOf<TOp> | Payload | Response>,
+  >(
+    value: (this: This, ctx: ContextOf<TOp>) => Ret,
+    context: ClassMethodDecoratorContext<This, (this: This, ctx: ContextOf<TOp>) => Ret>,
+  ): void => {
+    if (context.kind !== 'method') {
+      throw new TypeError('@Handle can only decorate methods')
+    }
+    registerMethodRoute(
+      value as unknown as AnyMethod,
+      context as unknown as MethodDecoratorContextLike,
+      {
+        method: operation.method,
+        path: operation.path,
+        propertyKey: context.name,
+        contract: { operation, validateResponse },
+      },
+    )
   }
 }
 

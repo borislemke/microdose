@@ -1,7 +1,7 @@
 {
   "name": "microdose",
-  "version": "2.0.0",
-  "description": "A zero-dependency TypeScript HTTP micro-framework for Bun and Node using TC39 Stage 3 decorators.",
+  "version": "2.1.0",
+  "description": "A zero-dependency, microservice-centric TypeScript framework for Bun and Node with minimal setup and overhead.",
   "author": "Boris Lemke <dimaslemke@gmail.com>",
   "license": "MIT",
   "homepage": "https://github.com/borislemke/microdose#readme",
@@ -11,12 +11,15 @@
     "node": ">=22.0.0"
   },
   "keywords": [
+    "microservice",
+    "microservices",
     "framework",
     "bun",
     "node",
     "typescript",
     "http",
-    "decorators"
+    "decorators",
+    "zero-dependencies"
   ],
   "repository": {
     "type": "git",
@@ -31,6 +34,18 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./client": {
+      "types": "./dist/client_entry.d.ts",
+      "import": "./dist/client_entry.js"
+    },
+    "./openapi": {
+      "types": "./dist/openapi_entry.d.ts",
+      "import": "./dist/openapi_entry.js"
+    },
+    "./middleware": {
+      "types": "./dist/middleware_entry.d.ts",
+      "import": "./dist/middleware_entry.js"
     }
   },
   "files": [

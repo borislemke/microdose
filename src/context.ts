@@ -1,5 +1,6 @@
-import { badRequest, notAcceptable } from './errors.js'
+import { HttpError, badRequest, notAcceptable } from './errors.js'
 import { defaultContentTypeForMime, negotiateAccept, resolveMimeType } from './negotiate.js'
+import type { ProblemDetails, ProblemDetailsInit } from './problem_types.js'
 import { STATUS_TEXT } from './status.js'
 import { parseQuery } from './url.js'
 
@@ -176,6 +177,8 @@ export interface RequestSource {
   readText(): Promise<string>
   readJson?<T = unknown>(): Promise<T>
   readArrayBuffer(): Promise<ArrayBuffer>
+  readRawBody?(): Promise<Uint8Array>
+  getSignal?(): AbortSignal
   getRequest(): Request
 }
 
@@ -187,20 +190,31 @@ export function isPayload(value: unknown): value is Payload {
   )
 }
 
+export type ErrorPostHook = (result: Payload | Response) => Payload | Response
+
 export class Context {
   readonly method: string
   readonly url: string
   params: Record<string, string>
+  body: unknown = undefined
 
   protected _path: string | null
   private readonly _queryString: string
   private readonly _source: RequestSource | null
   private _query: Record<string, string | string[]> | null = null
+  private _validatedHeaders: Record<string, string | undefined> | null = null
   private _locals: Record<string, unknown> | null = null
   private _status = 200
   private _flatHeaders: Record<string, string | string[]> | null = null
   private _contentType: string | null = null
   private _hasArrayHeader = false
+  private _fallbackSignal: AbortSignal | null = null
+  private _attachedSignals: AbortSignal[] | null = null
+  private _combinedSignal: AbortSignal | null = null
+  private _rawBodyCache: Promise<Uint8Array> | null = null
+  private _errorPostHooks: ErrorPostHook[] | null = null
+  /** Internal flag set by traceContext() so problemErrorHandler respects echoHeaders & custom requestIdHeader. */
+  _traceHeadersManaged = false
 
   constructor(
     method: string,
@@ -246,6 +260,34 @@ export class Context {
     return this._query
   }
 
+  get headers(): Record<string, string | undefined> {
+    if (this._validatedHeaders !== null) {
+      return this._validatedHeaders
+    }
+    return this._getHeadersRecord()
+  }
+
+  /** Internal helper used by @Handle contract validation to attach validated values in-place. */
+  _applyValidated(validated: {
+    params?: unknown
+    query?: unknown
+    body?: unknown
+    headers?: unknown
+  }): void {
+    if ('params' in validated) {
+      this.params = validated.params as Record<string, string>
+    }
+    if ('query' in validated) {
+      this._query = validated.query as Record<string, string | string[]>
+    }
+    if ('body' in validated) {
+      this.body = validated.body
+    }
+    if ('headers' in validated) {
+      this._validatedHeaders = validated.headers as Record<string, string | undefined>
+    }
+  }
+
   get locals(): Record<string, unknown> {
     if (this._locals === null) {
       this._locals = {}
@@ -257,12 +299,52 @@ export class Context {
     return this._getRequest()
   }
 
+  get signal(): AbortSignal {
+    if (this._attachedSignals === null) {
+      return this._getSignal()
+    }
+    if (this._combinedSignal === null) {
+      this._combinedSignal = AbortSignal.any([this._getSignal(), ...this._attachedSignals])
+    }
+    return this._combinedSignal
+  }
+
+  /** Internal helper used by timeout middleware to compose request abort signals lazily. */
+  _attachSignal(signal: AbortSignal): void {
+    if (this._attachedSignals === null) {
+      this._attachedSignals = [signal]
+    } else {
+      this._attachedSignals.push(signal)
+    }
+    this._combinedSignal = null
+  }
+
+  protected _getSignal(): AbortSignal {
+    if (this._source?.getSignal) {
+      return this._source.getSignal()
+    }
+    if (this._fallbackSignal === null) {
+      this._fallbackSignal = new AbortController().signal
+    }
+    return this._fallbackSignal
+  }
+
   protected _getHeader(name: string): string | null {
     return this._source ? this._source.getHeader(name.toLowerCase()) : null
   }
 
   protected _getHeaderLower(lowerName: string): string | null {
     return this._source ? this._source.getHeader(lowerName) : null
+  }
+
+  protected _getHeadersRecord(): Record<string, string | undefined> {
+    const out: Record<string, string | undefined> = {}
+    if (this._source) {
+      this._source.getRequest().headers.forEach((value, key) => {
+        out[key.toLowerCase()] = value
+      })
+    }
+    return out
   }
 
   protected _readText(): Promise<string> {
@@ -277,6 +359,17 @@ export class Context {
   protected _readArrayBuffer(): Promise<ArrayBuffer> {
     if (!this._source) return Promise.resolve(new ArrayBuffer(0))
     return this._source.readArrayBuffer()
+  }
+
+  protected _readRawBody(): Promise<Uint8Array> {
+    if (this._rawBodyCache === null) {
+      if (this._source?.readRawBody) {
+        this._rawBodyCache = this._source.readRawBody()
+      } else {
+        this._rawBodyCache = this._readArrayBuffer().then((buf) => new Uint8Array(buf))
+      }
+    }
+    return this._rawBodyCache
   }
 
   protected _getRequest(): Request {
@@ -307,10 +400,15 @@ export class Context {
     return this._readArrayBuffer()
   }
 
+  rawBody(): Promise<Uint8Array> {
+    return this._readRawBody()
+  }
+
   readJson<T = unknown>(): Promise<T> {
     const native = this._readJson<T>()
     if (native !== null) {
-      return native.catch(() => {
+      return native.catch((err: unknown) => {
+        if (err instanceof HttpError) throw err
         throw badRequest('Invalid JSON body')
       })
     }
@@ -322,7 +420,8 @@ export class Context {
           throw badRequest('Invalid JSON body')
         }
       },
-      () => {
+      (err: unknown) => {
+        if (err instanceof HttpError) throw err
         throw badRequest('Invalid JSON body')
       },
     )
@@ -353,6 +452,30 @@ export class Context {
     this._flatHeaders = null
     this._contentType = null
     this._hasArrayHeader = false
+  }
+
+  /** Internal helper for middleware (cors, rateLimit, traceContext) to decorate error responses. */
+  _addErrorPostHook(hook: ErrorPostHook): void {
+    if (this._errorPostHooks === null) {
+      this._errorPostHooks = [hook]
+    } else {
+      this._errorPostHooks.push(hook)
+    }
+  }
+
+  /** Internal helper invoked once after an error handler produces a Payload or Response. */
+  _applyErrorPostHooks(result: Payload | Response): Payload | Response {
+    const hooks = this._errorPostHooks
+    if (hooks === null) return result
+    this._errorPostHooks = null
+    let current = result
+    for (let i = 0; i < hooks.length; i++) {
+      const hook = hooks[i]
+      if (hook) {
+        current = hook(current)
+      }
+    }
+    return current
   }
 
   status(code: number): this {
@@ -466,6 +589,19 @@ export class Context {
     }
     const body = STATUS_TEXT[status] ?? String(status)
     return this._buildPayload(body, 'text/plain; charset=utf-8', status)
+  }
+
+  problem(init: ProblemDetailsInit): Payload {
+    const payload: ProblemDetails = {
+      ...init,
+      type: init.type ?? 'about:blank',
+      title: init.title ?? STATUS_TEXT[init.status] ?? 'Error',
+      status: init.status,
+      instance: init.instance ?? this.path,
+    }
+    const serialized = JSON.stringify(payload)
+    this.set('content-type', 'application/problem+json; charset=utf-8')
+    return this._buildPayload(serialized, 'application/problem+json; charset=utf-8', payload.status)
   }
 
   format(handlers: FormatHandlers): Payload | Response | Promise<Payload | Response> {

@@ -1,6 +1,6 @@
 # Contributing to `microdose`
 
-Thank you for your interest in contributing to `microdose`. This project aims to stay tiny, fast, standards-compliant, and zero-dependency across both **Bun** and **Node.js**.
+Thank you for your interest in contributing to `microdose`. This project is a microservice-centric TypeScript framework built to stay minimal-setup, low-overhead, standards-compliant, and zero-dependency across both **Bun** and **Node.js**.
 
 Please read our [Code of Conduct](./CODE_OF_CONDUCT.md) before participating. For security vulnerabilities, follow [SECURITY.md](./SECURITY.md) instead of opening a public issue.
 

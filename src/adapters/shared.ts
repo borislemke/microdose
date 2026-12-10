@@ -10,9 +10,24 @@ import { HttpError } from '../errors.js'
 export type NotFoundHandler = (ctx: Context) => HandlerResult | Promise<HandlerResult>
 export type ErrorHandler = (err: unknown, ctx: Context) => HandlerResult | Promise<HandlerResult>
 
+export interface ServerCloseOptions {
+  readonly force?: boolean
+  readonly timeoutMs?: number
+}
+
+export interface ServerHardeningOptions {
+  readonly maxBodyBytes?: number
+  readonly headersTimeoutMs?: number
+  readonly requestTimeoutMs?: number
+  readonly keepAliveTimeoutMs?: number
+  readonly maxRequestsPerSocket?: number
+  readonly idleTimeoutSec?: number
+}
+
 export interface AdapterOptions {
   readonly notFound: NotFoundHandler
   readonly onError: ErrorHandler
+  readonly maxBodyBytes?: number
 }
 
 export interface Server {
@@ -20,7 +35,8 @@ export interface Server {
   readonly hostname: string
   readonly url: string
   readonly runtime: 'bun' | 'node'
-  close(): Promise<void>
+  readonly inFlight: number
+  close(options?: ServerCloseOptions): Promise<void>
 }
 
 export function defaultNotFound(ctx: Context): Payload {
@@ -49,16 +65,16 @@ export function runSafeErrorHandler(
     const out = onError(err, ctx)
     if (out instanceof Promise) {
       return out
-        .then((resolved) => normalizeResult(ctx, resolved))
+        .then((resolved) => ctx._applyErrorPostHooks(normalizeResult(ctx, resolved)))
         .catch(() => {
           ctx._resetResponse()
-          return ctx.sendStatus(500)
+          return ctx._applyErrorPostHooks(ctx.sendStatus(500))
         })
     }
-    return normalizeResult(ctx, out)
+    return ctx._applyErrorPostHooks(normalizeResult(ctx, out))
   } catch {
     ctx._resetResponse()
-    return ctx.sendStatus(500)
+    return ctx._applyErrorPostHooks(ctx.sendStatus(500))
   }
 }
 

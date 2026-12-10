@@ -54,16 +54,23 @@ export interface App {
 ### `Server`
 
 ```ts
+export interface ServerCloseOptions {
+  readonly force?: boolean
+  readonly timeoutMs?: number
+}
+
 export interface Server {
   readonly port: number
   readonly hostname: string
   readonly url: string
   readonly runtime: 'bun' | 'node'
-  close(): Promise<void>
+  readonly inFlight: number
+  close(options?: ServerCloseOptions): Promise<void>
 }
 ```
 
-- **`close()`**: Gracefully shuts down the server (`server.stop(true)` on Bun; `server.close()` + `closeAllConnections()` on Node).
+- **`inFlight`**: Count of currently active HTTP requests.
+- **`close(options?)`**: Gracefully drains in-flight requests (`server.stop(false)` on Bun; `server.close()` + `closeIdleConnections()` on Node) with a `timeoutMs` fallback (default `10_000ms`) or immediate teardown when `force: true`.
 
 ### `NotFoundHandler` & `ErrorHandler`
 
@@ -417,3 +424,42 @@ export function parseQuery(queryString: string): Record<string, string | string[
 - `splitPathAndQuery`: Handles both origin-form (`'/users/42?a=1'`) and absolute-form (`'http://host/users/42?a=1'`) URLs without constructing a `URL` object.
 - `safeDecodeParam`: Fast-path returns `segment` untouched when no `'%'` is present; falls back cleanly on malformed percent-encoding instead of throwing `URIError`.
 - `parseQuery`: Accepts an optional leading `'?'`, decodes `+` as space and percent-encoded UTF-8, aggregates repeated keys into `string[]`, and drops `__proto__`, `constructor`, and `prototype`.
+
+---
+
+## Microservice Runtime (`v2.1`)
+
+### `createService(options)` & `serveService(options)`
+
+Production-ready microservice bootstrap returning a [`ServiceApp`](../src/service.ts) (`createService`) or started [`RunningService`](../src/service.ts) (`serveService`):
+
+- Mounts `/healthz`, `/readyz` (cached + deduplicated async readiness checks), and `/startupz` unless `probes: false`.
+- Auto-mounts `/openapi.json` (OpenAPI 3.1.0) when `contracts` are provided unless `openapi: false`.
+- Enables W3C `traceContext()`, structured NDJSON `requestLogger()`, RFC 9457 `problemErrorHandler()`, hardened body/socket limits (`maxBodyBytes: 1 MiB`, Slowloris timeouts), and `SIGTERM`/`SIGINT` graceful drain with `hooks.onStart`, `hooks.onReady`, and reverse-order `hooks.onShutdown`.
+
+### Contracts, `@Handle(op)`, Typed Client & OpenAPI (`microdose/client`, `microdose/openapi`)
+
+- `defineContract(prefix, operations)` & `route.{get,post,put,patch,delete,head,options}(path, spec?)` — Define Standard Schema v1 (`StandardSchemaV1` / `StandardJSONSchemaV1`) API contracts with zero runtime dependencies.
+- `@Router(contract, childrenOrOptions?)` & `@Handle(operation, { validateResponse? })` — Stage 3 decorators enforcing `ContextOf<Op>` and `ResponseOf<Op>` at compile time and validating `params`, `query`, `headers`, and `body` into `422` RFC 9457 Problem Details at runtime.
+- `createClient(contract, options)` — Browser/edge-safe typed RPC client (exported from `microdose/client` with zero `node:*` imports) supporting automatic child-span `traceparent` forwarding, `timeoutMs`, exponential-backoff jitter `retries` honoring `Retry-After`, and `ServiceClientError` decoding.
+- `generateOpenApi(contracts, info)` — Generates OpenAPI 3.1.0 JSON via `StandardJSONSchemaV1` (`draft-2020-12`), exported from `microdose/openapi`.
+
+### Observability & RFC 9457 Problem Details
+
+- `traceContext(options?)`, `getTraceContext()`, `runWithTraceContext(trace, fn)`, `parseTraceparent(header)`, `generateTraceId()`, `generateSpanId()`.
+- `createLogger(options?)`, `requestLogger(options?)` — Zero-dep NDJSON logger with trace correlation, nested key redaction, and `child(bindings)` support.
+- `problemErrorHandler(options?)`, `problemDetails(options?)`, `toProblemDetails(err, ctx, options?)`, `sendProblem(ctx, problem, headers?)`, `isProblemDetails(val)`, `ctx.problem(init)`.
+- Extended `HttpError` factories: `conflict`, `payloadTooLarge`, `unprocessableContent`, `validationError`, `tooManyRequests`, `serviceUnavailable`, `gatewayTimeout`.
+- Context hardening: lazy `ctx.signal: AbortSignal`, cached `ctx.rawBody(): Promise<Uint8Array>`, and `ctx.headers`.
+
+### Resilience & Security Middleware (`microdose/middleware`)
+
+- `bodyLimit({ maxBytes, message? })`
+- `timeout({ ms, message? })`
+- `cors({ origin?, methods?, allowedHeaders?, exposedHeaders?, credentials?, maxAge? })`
+- `rateLimit({ limit, windowMs, key?, store?, skip?, message? })` + `MemoryRateLimitStore`
+- `idempotency({ header?, ttlMs?, methods?, store?, requireKey?, keyPrefix? })` + `MemoryIdempotencyStore`
+- `webhookHmac({ secret, header, algorithm?, encoding?, prefix?, timestampHeader?, toleranceSec?, buildPayload? })`
+- `problemDetails(options?)`, `traceContext(options?)`, `requestLogger(options?)`, `etag(options?)`, `xPoweredBy(value?)`
+
+For full usage patterns and Kubernetes deployment guidance, see **[docs/microservices.md](./microservices.md)**.

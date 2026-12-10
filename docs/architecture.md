@@ -1,6 +1,6 @@
 # Architecture Guide
 
-This document explains how `microdose` v2 achieves near-raw-server throughput on both **Bun** and **Node.js** while shipping **zero runtime dependencies** and strict RFC 9110 semantics.
+This document explains how `microdose` v2 keeps setup minimal and runtime CPU/memory overhead close to raw **Bun** and **Node.js** servers while shipping **zero runtime dependencies** and strict RFC 9110 semantics.
 
 ## High-Level Pipeline
 
@@ -113,3 +113,14 @@ When running on Node (`runtime: 'node'` or `'auto'` on Node):
 - `negotiateAccept()` includes a zero-allocation fast path for simple single exact media types (e.g. `Accept: application/json`), bypassing parser allocations completely on typical API traffic.
 - Complex `Accept` headers (multiple media ranges, `q`-values, wildcards, and media type parameters) are parsed in a single index-scanning pass with zero regexes (immune to ReDoS) and ranked strictly by RFC 9110 `q`-value → specificity → declaration order.
 - `ctx.format()` automatically calls `ctx.vary('Accept')`, sets the matched default `Content-Type` (while respecting explicit `ctx.set('Content-Type', ...)` overrides), restores state if a handler throws, and throws `406 Not Acceptable` (with `Vary: Accept`) when no candidate matches and no `default` handler is provided.
+
+---
+
+## 6. Browser/Edge Safety Boundary & Production Microservice Layer (`v2.1`)
+
+`microdose` cleanly separates its pure Web-Standard contract/client/OpenAPI graph from its Bun/Node server runtime:
+
+- **Pure Web Boundary (`microdose/client` & `microdose/openapi`)**: `schema.ts`, `contract.ts`, `client.ts`, `openapi.ts`, `ambient_trace.ts`, `problem_types.ts`, and `url.ts` contain **zero `node:*` imports** and **zero `Buffer` references** — verified automatically in CI and `scripts/smoke-pack.mjs`.
+- **Ambient Trace Bridge (`src/ambient_trace.ts`)**: `src/trace.ts` registers an `AsyncLocalStorage`-backed trace provider on a shared global symbol (`Symbol.for('microdose.ambientTraceProvider')`). `createClient()` reads that hook if present to mint fresh child W3C `traceparent` headers automatically inside microservices while remaining 100% browser/edge-safe.
+- **Zero-Overhead Lean Preservation**: `createApp()` never allocates `AsyncLocalStorage`, `AbortController`, or probe routes unless opted in. `ctx.signal` attaches disconnect listeners lazily on first read, and `WebContext` preserves Bun's native C++ `req.json()` fast path whenever neither `rawBody()` nor `maxBodyBytes` is active.
+- **Automatic CORS Preflight Synthesis**: When `cors()` middleware is mounted on any route tree, `compileRouterTree()` synthesizes matching `OPTIONS` routes (running only middleware up to `cors()`) for paths without an explicit `@Options`/`@All` handler — avoiding `405` failures without adding runtime router overhead.

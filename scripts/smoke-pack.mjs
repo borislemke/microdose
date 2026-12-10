@@ -58,15 +58,35 @@ const ALLOWED_ROOT_FILES = new Set([
 
 const CONSUMER_SOURCE = `import {
   type Context,
+  type ContextOf,
   Get,
+  Handle,
   HttpError,
   Router,
   Use,
   badRequest,
   createApp,
+  createService,
   etag,
   xPoweredBy,
 } from 'microdose'
+import {
+  ServiceClientError,
+  type StandardJSONSchemaV1,
+  type StandardSchemaV1,
+  createClient,
+  defineContract,
+  route,
+} from 'microdose/client'
+import {
+  bodyLimit,
+  cors,
+  idempotency,
+  problemDetails,
+  rateLimit,
+  timeout,
+} from 'microdose/middleware'
+import { generateOpenApi } from 'microdose/openapi'
 
 function assertEqual(actual: unknown, expected: unknown, label: string): void {
   if (actual !== expected) {
@@ -96,7 +116,7 @@ class AppRouter {
   }
 }
 
-// Verify in-process Web Standard fetch() + HttpError handling
+// 1. Verify v2.0 createApp + fetch() + live HTTP server backwards compatibility
 const app = createApp(AppRouter, {
   onError: (err, ctx) => {
     if (err instanceof HttpError) {
@@ -111,7 +131,6 @@ assertEqual(errRes.status, 400, 'fetch error status')
 const errJson = (await errRes.json()) as { error: string }
 assertEqual(errJson.error, 'bad payload', 'fetch error message')
 
-// Verify live HTTP server across native runtime adapter
 const server = await app.listen({ port: 0, hostname: '127.0.0.1' })
 
 try {
@@ -124,8 +143,6 @@ try {
   }
   assertEqual(await homeRes.text(), 'Hello from tarball!', 'home body')
 
-  // WHATWG Fetch injects 'Cache-Control: no-cache' if a manual conditional header is sent
-  // without an explicit Cache-Control header; pass 'max-age=0' for standard revalidation.
   const notModRes = await fetch(\`\${server.url}/\`, {
     headers: { 'If-None-Match': homeEtag, 'Cache-Control': 'max-age=0' },
   })
@@ -137,10 +154,131 @@ try {
   const userJson = (await userRes.json()) as { id: string; ok: boolean }
   assertEqual(userJson.id, '42', 'user id')
   assertEqual(userJson.ok, true, 'user ok')
-
-  console.log(\`smoke-pack runtime check passed on \${server.runtime} (\${server.url})\`)
 } finally {
   await server.close()
+}
+
+// 2. Verify v2.1 microservice vertical slice across all 4 subpath exports
+const orderBodySchema: StandardSchemaV1<{ sku: string }> & StandardJSONSchemaV1<{ sku: string }> = {
+  '~standard': {
+    version: 1,
+    vendor: 'smoke',
+    validate(val) {
+      const rec = val as Record<string, unknown>
+      if (typeof rec?.sku !== 'string' || rec.sku.length === 0) {
+        return { issues: [{ path: ['sku'], message: 'sku required' }] }
+      }
+      return { value: { sku: rec.sku } }
+    },
+    jsonSchema: {
+      input: () => ({ type: 'object', required: ['sku'], properties: { sku: { type: 'string' } } }),
+      output: () => ({ type: 'object', required: ['sku'], properties: { sku: { type: 'string' } } }),
+    },
+  },
+}
+
+const orderResSchema: StandardSchemaV1<{ id: string; sku: string }> &
+  StandardJSONSchemaV1<{ id: string; sku: string }> = {
+  '~standard': {
+    version: 1,
+    vendor: 'smoke',
+    validate: (val) => ({ value: val as { id: string; sku: string } }),
+    jsonSchema: {
+      input: () => ({
+        type: 'object',
+        required: ['id', 'sku'],
+        properties: { id: { type: 'string' }, sku: { type: 'string' } },
+      }),
+      output: () => ({
+        type: 'object',
+        required: ['id', 'sku'],
+        properties: { id: { type: 'string' }, sku: { type: 'string' } },
+      }),
+    },
+  },
+}
+
+const ordersContract = defineContract('/v1/orders', {
+  create: route.post('/', {
+    body: orderBodySchema,
+    response: orderResSchema,
+    status: 201,
+  }),
+})
+
+const standaloneDoc = generateOpenApi([ordersContract], { title: 'Orders', version: '1.0.0' })
+assertEqual(standaloneDoc.openapi, '3.1.0', 'standalone openapi version')
+
+@Router(ordersContract)
+class OrdersController {
+  private seq = 0
+
+  @Handle(ordersContract.create, { validateResponse: true })
+  create(ctx: ContextOf<typeof ordersContract.create>) {
+    this.seq++
+    return { id: \`ord-\${this.seq}\`, sku: ctx.body.sku }
+  }
+}
+
+const service = createService({
+  name: 'smoke-orders',
+  version: '2.1.0',
+  routes: [OrdersController],
+  contracts: [ordersContract],
+  logging: false,
+  shutdown: { signals: false },
+  use: [
+    cors(),
+    bodyLimit({ maxBytes: 1024 }),
+    timeout({ ms: 5000 }),
+    rateLimit({ limit: 50, windowMs: 60_000 }),
+    idempotency(),
+    problemDetails(),
+  ],
+})
+
+const running = await service.start({ port: 0, hostname: '127.0.0.1' })
+
+try {
+  const health = await fetch(\`\${running.url}/healthz\`)
+  assertEqual(health.status, 200, 'healthz status')
+  const ready = await fetch(\`\${running.url}/readyz\`)
+  assertEqual(ready.status, 200, 'readyz status')
+  const startup = await fetch(\`\${running.url}/startupz\`)
+  assertEqual(startup.status, 200, 'startupz status')
+  const openapiRes = await fetch(\`\${running.url}/openapi.json\`)
+  assertEqual(openapiRes.status, 200, 'openapi status')
+  const openapiJson = (await openapiRes.json()) as { openapi: string }
+  assertEqual(openapiJson.openapi, '3.1.0', 'mounted openapi version')
+
+  const client = createClient(ordersContract, {
+    baseUrl: running.url,
+    retries: { maxAttempts: 2, baseDelayMs: 5 },
+  })
+  const created1 = await client.create(
+    { body: { sku: 'RING-1' } },
+    { headers: { 'Idempotency-Key': 'smoke-key-1' } },
+  )
+  const created2 = await client.create(
+    { body: { sku: 'RING-1' } },
+    { headers: { 'Idempotency-Key': 'smoke-key-1' } },
+  )
+  assertEqual(created1.id, 'ord-1', 'first create id')
+  assertEqual(created2.id, 'ord-1', 'replayed idempotent id')
+
+  let sawValidationErr = false
+  try {
+    await client.create({ body: { sku: '' } })
+  } catch (err) {
+    if (err instanceof ServiceClientError && err.status === 422) {
+      sawValidationErr = true
+    }
+  }
+  assertEqual(sawValidationErr, true, '422 validation error decoded to ServiceClientError')
+
+  console.log(\`smoke-pack runtime check passed on \${running.runtime} (\${running.url})\`)
+} finally {
+  await running.close()
 }
 `
 
@@ -164,6 +302,15 @@ try {
     'package/dist/index.js',
     'package/dist/index.d.ts',
     'package/dist/index.js.map',
+    'package/dist/client_entry.js',
+    'package/dist/client_entry.d.ts',
+    'package/dist/client_entry.js.map',
+    'package/dist/openapi_entry.js',
+    'package/dist/openapi_entry.d.ts',
+    'package/dist/openapi_entry.js.map',
+    'package/dist/middleware_entry.js',
+    'package/dist/middleware_entry.d.ts',
+    'package/dist/middleware_entry.js.map',
   ]) {
     assert.ok(tarList.includes(requiredFile), `Tarball must include ${requiredFile}`)
   }
@@ -218,6 +365,33 @@ try {
       `Sourcemap ${relPath} must embed non-empty inline sourcesContent`,
     )
   }
+
+  // Verify microdose/client and microdose/openapi built JS graphs contain ZERO node:* imports and ZERO Buffer references
+  const installedDist = join(consumerDir, 'node_modules', 'microdose', 'dist')
+  const importRe = /(?:from|import)\s+['"]([^'"]+)['"]/g
+  for (const entryJs of ['client_entry.js', 'openapi_entry.js']) {
+    const visited = new Set()
+    const queue = [join(installedDist, entryJs)]
+    while (queue.length > 0) {
+      const file = queue.pop()
+      if (!file || visited.has(file)) continue
+      visited.add(file)
+      const js = readFileSync(file, 'utf8')
+      assert.ok(!/\bBuffer\b/.test(js), `Packed ${file} must not reference Node Buffer`)
+      for (const m of js.matchAll(importRe)) {
+        const spec = m[1]
+        if (!spec) continue
+        assert.ok(!spec.startsWith('node:'), `Packed ${file} must not import "${spec}"`)
+        if (spec.startsWith('.')) {
+          queue.push(join(file, '..', spec))
+        }
+      }
+    }
+    assert.ok(visited.size >= 2, `Expected to verify >=2 built modules for ${entryJs}`)
+  }
+  console.log(
+    'smoke-pack browser/edge zero-node-imports check passed (microdose/client + microdose/openapi)',
+  )
 
   writeFileSync(join(consumerDir, 'consumer.ts'), CONSUMER_SOURCE)
 

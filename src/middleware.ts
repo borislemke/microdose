@@ -17,14 +17,25 @@ export type SyncPostHook = (
 ) => Payload | Response | Promise<Payload | Response>
 
 export const SYNC_POST_HOOK = Symbol('microdose.syncPostHook')
+export const PREFLIGHT_MIDDLEWARE = Symbol('microdose.preflightMiddleware')
 
 interface SyncPostHookMiddleware extends Middleware {
   readonly [SYNC_POST_HOOK]?: SyncPostHook
+  readonly [PREFLIGHT_MIDDLEWARE]?: true
 }
 
 export function attachSyncPostHook(mw: Middleware, hook: SyncPostHook): Middleware {
   ;(mw as { [SYNC_POST_HOOK]?: SyncPostHook })[SYNC_POST_HOOK] = hook
   return mw
+}
+
+export function markPreflightMiddleware(mw: Middleware): Middleware {
+  ;(mw as { [PREFLIGHT_MIDDLEWARE]?: true })[PREFLIGHT_MIDDLEWARE] = true
+  return mw
+}
+
+export function isPreflightMiddleware(mw: Middleware): boolean {
+  return (mw as SyncPostHookMiddleware)[PREFLIGHT_MIDDLEWARE] === true
 }
 
 function getSyncPostHook(mw: Middleware): SyncPostHook | undefined {

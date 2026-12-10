@@ -377,9 +377,9 @@ function renderBenchmarkMarkdown(nodeData, bunData) {
   })()
 
   const lines = [
-    '# microdose v2 — Fair Dual-Runtime HTTP Benchmark Suite',
+    '# microdose v2 — Overhead & Footprint Benchmark Suite',
     '',
-    'Scientifically fair, parity-verified benchmarks comparing **`microdose` v2.0.0** against modern Node.js and Bun HTTP frameworks — with **identical HTTP work** (weak SHA-1 ETag hashing, `If-None-Match` → `304`, RFC 9110 `Accept` content negotiation + `Vary: Accept`, `Content-Type; charset=utf-8`, `Content-Length`, `X-Powered-By`, and JSON body parsing) across a **20-route** app.',
+    'Parity-verified benchmarks measuring how little CPU and memory overhead **`microdose` v2.0.0** adds over raw `node:http` and `Bun.serve` compared to modern Node.js and Bun frameworks — with **identical HTTP work** (weak SHA-1 ETag hashing, `If-None-Match` → `304`, RFC 9110 `Accept` content negotiation + `Vary: Accept`, `Content-Type; charset=utf-8`, `Content-Length`, `X-Powered-By`, and JSON body parsing) across a **20-route** service.',
     '',
     '## Test Environment & Methodology',
     '',

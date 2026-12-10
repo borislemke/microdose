@@ -1,3 +1,4 @@
+import type { AnyContractOperation } from './contract.js'
 import type { Middleware } from './middleware.js'
 
 export type RouterConstructor = new () => object
@@ -5,10 +6,16 @@ export type AnyMethod = (...args: never[]) => unknown
 
 export type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD' | 'OPTIONS' | 'ALL'
 
+export interface ContractRouteBinding {
+  readonly operation: AnyContractOperation
+  readonly validateResponse: boolean
+}
+
 export interface RouteMeta {
   readonly method: HttpMethod
   readonly path: string
   readonly propertyKey: string | symbol
+  readonly contract?: ContractRouteBinding
 }
 
 export interface RouterMeta {

@@ -1,25 +1,58 @@
 import { type IncomingMessage, type ServerResponse, createServer } from 'node:http'
-import type { AddressInfo } from 'node:net'
+import type { AddressInfo, Socket } from 'node:net'
 import { Readable } from 'node:stream'
 import { Context, type Payload, isPayload, normalizeResult } from '../context.js'
-import { methodNotAllowed } from '../errors.js'
+import { methodNotAllowed, payloadTooLarge } from '../errors.js'
 import type { RadixRouter } from '../router.js'
 import { splitPathAndQuery } from '../url.js'
-import { type AdapterOptions, type Server, runSafeErrorHandler } from './shared.js'
+import {
+  type AdapterOptions,
+  type Server,
+  type ServerCloseOptions,
+  type ServerHardeningOptions,
+  runSafeErrorHandler,
+} from './shared.js'
 
 const EMPTY_PARAMS: Record<string, string> = Object.freeze({})
 
-function readIncomingBody(req: IncomingMessage): Promise<Buffer> {
+function readIncomingBody(req: IncomingMessage, maxBodyBytes?: number): Promise<Buffer> {
+  if (maxBodyBytes !== undefined) {
+    const clHeader = req.headers['content-length']
+    const clRaw = Array.isArray(clHeader) ? clHeader[0] : clHeader
+    if (clRaw !== undefined) {
+      const declared = Number(clRaw)
+      if (Number.isFinite(declared) && declared > maxBodyBytes) {
+        if (!req.readableEnded) {
+          req.resume()
+        }
+        return Promise.reject(payloadTooLarge())
+      }
+    }
+  }
+
   if (req.readableEnded) {
     return Promise.resolve(Buffer.alloc(0))
   }
+
   return new Promise<Buffer>((resolve, reject) => {
     let first: Buffer | null = null
     let chunks: Buffer[] | null = null
+    let totalBytes = 0
     let settled = false
 
-    req.on('data', (chunk: Buffer | string) => {
+    const onData = (chunk: Buffer | string): void => {
+      if (settled) return
       const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk
+      totalBytes += buf.byteLength
+      if (maxBodyBytes !== undefined && totalBytes > maxBodyBytes) {
+        settled = true
+        first = null
+        chunks = null
+        req.off('data', onData)
+        req.resume()
+        reject(payloadTooLarge())
+        return
+      }
       if (first === null) {
         first = buf
       } else if (chunks === null) {
@@ -27,7 +60,9 @@ function readIncomingBody(req: IncomingMessage): Promise<Buffer> {
       } else {
         chunks.push(buf)
       }
-    })
+    }
+
+    req.on('data', onData)
 
     req.once('end', () => {
       if (settled) return
@@ -64,26 +99,69 @@ function readIncomingBody(req: IncomingMessage): Promise<Buffer> {
 
 class NodeContext extends Context {
   private readonly _req: IncomingMessage
+  private readonly _res: ServerResponse
+  private readonly _maxBodyBytes: number | undefined
   private _bodyPromise: Promise<Buffer> | null = null
   private _cachedRequest: Request | null = null
+  private _abortController: AbortController | null = null
 
   constructor(
     req: IncomingMessage,
+    res: ServerResponse,
     method: string,
     pathname: string,
     rawUrl: string,
     queryString: string,
     params: Record<string, string>,
+    maxBodyBytes: number | undefined,
   ) {
     super(method, pathname, rawUrl, queryString, params, null)
     this._req = req
+    this._res = res
+    this._maxBodyBytes = maxBodyBytes
   }
 
   private _getBody(): Promise<Buffer> {
     if (this._bodyPromise === null) {
-      this._bodyPromise = readIncomingBody(this._req)
+      this._bodyPromise = readIncomingBody(this._req, this._maxBodyBytes)
     }
     return this._bodyPromise
+  }
+
+  protected override _getSignal(): AbortSignal {
+    if (this._abortController === null) {
+      const controller = new AbortController()
+      this._abortController = controller
+      if (
+        (this._req.destroyed && !this._req.complete) ||
+        (this._res.destroyed && !this._res.writableFinished)
+      ) {
+        controller.abort(new Error('Client disconnected'))
+      } else {
+        const onAbort = (): void => {
+          cleanup()
+          if (!controller.signal.aborted) {
+            controller.abort(new Error('Client disconnected'))
+          }
+        }
+        const onResClose = (): void => {
+          if (!this._res.writableFinished) {
+            onAbort()
+          } else {
+            cleanup()
+          }
+        }
+        const cleanup = (): void => {
+          this._req.off('aborted', onAbort)
+          this._res.off('close', onResClose)
+          this._res.off('finish', cleanup)
+        }
+        this._req.once('aborted', onAbort)
+        this._res.once('close', onResClose)
+        this._res.once('finish', cleanup)
+      }
+    }
+    return this._abortController.signal
   }
 
   protected override _getHeader(name: string): string | null {
@@ -97,6 +175,22 @@ class NodeContext extends Context {
     const val = this._req.headers[lowerName]
     if (val === undefined) return null
     return Array.isArray(val) ? val.join(', ') : val
+  }
+
+  protected override _getHeadersRecord(): Record<string, string | undefined> {
+    const out: Record<string, string | undefined> = {}
+    const raw = this._req.headers
+    for (const key in raw) {
+      const val = raw[key]
+      if (val !== undefined) {
+        out[key] = Array.isArray(val) ? val.join(', ') : val
+      }
+    }
+    return out
+  }
+
+  protected override _readRawBody(): Promise<Uint8Array> {
+    return this._getBody().then((buf) => new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength))
   }
 
   protected override _readText(): Promise<string> {
@@ -310,9 +404,23 @@ function handleNodeError(
 export async function startNodeServer(
   router: RadixRouter,
   options: AdapterOptions,
-  listenOpts: { port: number; hostname?: string | undefined },
+  listenOpts: { port: number; hostname?: string | undefined } & ServerHardeningOptions,
 ): Promise<Server> {
+  const maxBodyBytes = listenOpts.maxBodyBytes ?? options.maxBodyBytes
+  let inFlight = 0
+  const activeSockets = new Set<Socket>()
+
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+    inFlight++
+    let finished = false
+    const onDone = (): void => {
+      if (finished) return
+      finished = true
+      inFlight--
+    }
+    res.once('finish', onDone)
+    res.once('close', onDone)
+
     const method = req.method ?? 'GET'
     const isHead = method === 'HEAD'
     const rawUrl = req.url ?? '/'
@@ -329,7 +437,16 @@ export async function startNodeServer(
     const matched = router.match(method, pathname)
 
     if (matched.kind === 'found') {
-      const ctx = new NodeContext(req, method, pathname, rawUrl, queryString, matched.params)
+      const ctx = new NodeContext(
+        req,
+        res,
+        method,
+        pathname,
+        rawUrl,
+        queryString,
+        matched.params,
+        maxBodyBytes,
+      )
       try {
         const out = matched.handler(ctx)
         if (out instanceof Promise) {
@@ -346,7 +463,16 @@ export async function startNodeServer(
       return
     }
 
-    const ctx = new NodeContext(req, method, pathname, rawUrl, queryString, EMPTY_PARAMS)
+    const ctx = new NodeContext(
+      req,
+      res,
+      method,
+      pathname,
+      rawUrl,
+      queryString,
+      EMPTY_PARAMS,
+      maxBodyBytes,
+    )
 
     if (matched.kind === 'method_not_allowed') {
       handleNodeError(methodNotAllowed(matched.allowed), ctx, res, isHead, options)
@@ -368,6 +494,26 @@ export async function startNodeServer(
     }
   })
 
+  server.on('connection', (socket: Socket) => {
+    activeSockets.add(socket)
+    socket.once('close', () => {
+      activeSockets.delete(socket)
+    })
+  })
+
+  if (listenOpts.keepAliveTimeoutMs !== undefined) {
+    server.keepAliveTimeout = listenOpts.keepAliveTimeoutMs
+  }
+  if (listenOpts.headersTimeoutMs !== undefined) {
+    server.headersTimeout = listenOpts.headersTimeoutMs
+  }
+  if (listenOpts.requestTimeoutMs !== undefined) {
+    server.requestTimeout = listenOpts.requestTimeoutMs
+  }
+  if (listenOpts.maxRequestsPerSocket !== undefined) {
+    server.maxRequestsPerSocket = listenOpts.maxRequestsPerSocket
+  }
+
   return new Promise<Server>((resolve, reject) => {
     const onError = (err: Error): void => {
       reject(err)
@@ -382,26 +528,78 @@ export async function startNodeServer(
       const hostname = listenOpts.hostname ?? addr?.address ?? '127.0.0.1'
       const displayHost = hostname === '0.0.0.0' || hostname === '::' ? '127.0.0.1' : hostname
 
+      let closingPromise: Promise<void> | null = null
+      let closed = false
+      const forceTerminate = (): void => {
+        server.closeAllConnections?.()
+        for (const sock of activeSockets) {
+          sock.destroy()
+        }
+        activeSockets.clear()
+      }
+
       resolve({
         port,
         hostname,
         url: `http://${displayHost}:${port}`,
         runtime: 'node',
-        close(): Promise<void> {
-          return new Promise<void>((resClose, rejClose) => {
+        get inFlight(): number {
+          return inFlight
+        },
+        close(closeOpts?: ServerCloseOptions): Promise<void> {
+          if (closed) {
+            return Promise.resolve()
+          }
+          const force = closeOpts?.force ?? false
+          if (closingPromise !== null) {
+            if (force) {
+              forceTerminate()
+            }
+            return closingPromise
+          }
+
+          closingPromise = new Promise<void>((resClose, rejClose) => {
             if (!server.listening) {
+              closed = true
               resClose()
               return
             }
+
+            const timeoutMs = closeOpts?.timeoutMs ?? 10_000
+            let settled = false
+            let timer: ReturnType<typeof setTimeout> | undefined
+
             server.close((err) => {
+              if (timer !== undefined) clearTimeout(timer)
+              closed = true
+              if (settled) return
+              settled = true
               if (err && (err as NodeJS.ErrnoException).code !== 'ERR_SERVER_NOT_RUNNING') {
                 rejClose(err)
               } else {
                 resClose()
               }
             })
-            server.closeAllConnections?.()
+
+            if (force) {
+              forceTerminate()
+            } else {
+              server.closeIdleConnections?.()
+              if (timeoutMs >= 0 && Number.isFinite(timeoutMs)) {
+                timer = setTimeout(() => {
+                  forceTerminate()
+                  closed = true
+                  if (!settled) {
+                    settled = true
+                    resClose()
+                  }
+                }, timeoutMs)
+                timer.unref?.()
+              }
+            }
           })
+
+          return closingPromise
         },
       })
     }

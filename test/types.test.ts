@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
+  type ClientOptions,
+  ServiceClientError,
+  type StandardJSONSchemaV1,
+  type StandardSchemaV1,
+  createClient,
+  defineContract,
+  route,
+} from '../src/client_entry.js'
+import {
   type AcceptSpec,
   All,
   type App,
@@ -8,6 +17,7 @@ import {
   type CompiledPipeline,
   type CompiledRoute,
   Context,
+  type ContextOf,
   Delete,
   type ETagMiddlewareOptions,
   type ETagOptions,
@@ -16,12 +26,14 @@ import {
   type FreshRequestHeaders,
   type FreshResponseHeaders,
   Get,
+  Handle,
   type HandlerResult,
   Head,
   HttpError,
   type HttpMethod,
   HttpStatus,
   type ListenOptions,
+  type Logger,
   type Middleware,
   type NextFunction,
   type NotFoundHandler,
@@ -30,9 +42,12 @@ import {
   Patch,
   type Payload,
   Post,
+  type ProbeController,
+  type ProblemDetails,
   Put,
   RadixRouter,
   type RequestSource,
+  type ResponseOf,
   type RouteHandler,
   type RouteMatch,
   type RouteMeta,
@@ -40,16 +55,26 @@ import {
   type RouterConstructor,
   type RouterMeta,
   type RouterOptions,
+  type RunningService,
   STATUS_TEXT,
   type Server,
+  type ServerCloseOptions,
+  type ServiceApp,
+  type ServiceOptions,
+  type TraceContext,
   Use,
   badRequest,
   compileRouterTree,
   composePipeline,
   computeETag,
+  conflict,
   createApp,
+  createLogger,
+  createService,
   etag,
   forbidden,
+  gatewayTimeout,
+  getTraceContext,
   internalServerError,
   isFresh,
   isPayload,
@@ -60,12 +85,33 @@ import {
   notFound,
   parseAccept,
   parseQuery,
+  payloadTooLarge,
+  problemErrorHandler,
   safeDecodeParam,
   serve,
+  serveService,
+  serviceUnavailable,
   splitPathAndQuery,
+  tooManyRequests,
   unauthorized,
+  unprocessableContent,
+  validationError,
   xPoweredBy,
 } from '../src/index.js'
+import {
+  MemoryIdempotencyStore,
+  MemoryRateLimitStore,
+  bodyLimit,
+  cors,
+  idempotency,
+  problemDetails,
+  rateLimit,
+  requestLogger,
+  timeout,
+  traceContext,
+  webhookHmac,
+} from '../src/middleware_entry.js'
+import { type OpenApiDocument, generateOpenApi } from '../src/openapi_entry.js'
 
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
   ? true
@@ -305,6 +351,184 @@ function _typeContractsOnly(): void {
   // @ts-expect-error exactOptionalPropertyTypes disallows explicit undefined for port
   const badListen: ListenOptions = { port: undefined }
   expectType<ListenOptions>(badListen)
+
+  // v2.1 Microservice API compile-time contracts
+  const idSchema: StandardSchemaV1<{ id: string }, { id: number }> &
+    StandardJSONSchemaV1<{ id: string }, { id: number }> = {
+    '~standard': {
+      version: 1,
+      vendor: 'types-test',
+      validate: (v) => ({ value: { id: Number((v as { id: string }).id) } }),
+      jsonSchema: {
+        input: () => ({ type: 'object', properties: { id: { type: 'string' } }, required: ['id'] }),
+        output: () => ({
+          type: 'object',
+          properties: { id: { type: 'integer' } },
+          required: ['id'],
+        }),
+      },
+    },
+  }
+  const createBodySchema: StandardSchemaV1<{ sku: string }> = {
+    '~standard': {
+      version: 1,
+      vendor: 'types-test',
+      validate: (v) => ({ value: v as { sku: string } }),
+    },
+  }
+  const orderSchema: StandardSchemaV1<{ id: number; sku: string }> = {
+    '~standard': {
+      version: 1,
+      vendor: 'types-test',
+      validate: (v) => ({ value: v as { id: number; sku: string } }),
+    },
+  }
+
+  const ordersContract = defineContract('/v1/orders', {
+    list: route.get('/', { response: orderSchema }),
+    get: route.get('/:id', { params: idSchema, response: orderSchema }),
+    create: route.post('/', { body: createBodySchema, response: orderSchema, status: 201 }),
+  })
+
+  assertType<Equal<ResponseOf<typeof ordersContract.get>, { id: number; sku: string }>>()
+
+  @Router(ordersContract)
+  class TypedOrdersController {
+    @Handle(ordersContract.list)
+    list(_ctx: ContextOf<typeof ordersContract.list>) {
+      return { id: 1, sku: 'A' }
+    }
+
+    @Handle(ordersContract.get)
+    get(ctx: ContextOf<typeof ordersContract.get>) {
+      assertType<Equal<typeof ctx.params, { id: number }>>()
+      assertType<Equal<typeof ctx.query, Record<string, string | string[]>>>()
+      assertType<Equal<typeof ctx.body, undefined>>()
+      return { id: ctx.params.id, sku: 'B' }
+    }
+
+    @Handle(ordersContract.create, { validateResponse: true })
+    create(ctx: ContextOf<typeof ordersContract.create>) {
+      assertType<Equal<typeof ctx.body, { sku: string }>>()
+      return { id: 2, sku: ctx.body.sku }
+    }
+
+    // @ts-expect-error return shape must match contract response schema
+    @Handle(ordersContract.get)
+    badReturn(_ctx: ContextOf<typeof ordersContract.get>) {
+      return { wrong: true }
+    }
+  }
+  void TypedOrdersController
+
+  const clientOpts: ClientOptions = {
+    baseUrl: 'http://orders.internal',
+    timeoutMs: 3_000,
+    retries: { maxAttempts: 3, baseDelayMs: 50 },
+    propagateTrace: true,
+    validateResponse: true,
+  }
+  const client = createClient(ordersContract, clientOpts)
+  const listPromise = client.list()
+  assertType<Equal<typeof listPromise, Promise<{ id: number; sku: string }>>>()
+  const getPromise = client.get({ params: { id: '42' } })
+  assertType<Equal<typeof getPromise, Promise<{ id: number; sku: string }>>>()
+  const createPromise = client.create({ body: { sku: 'RING' } })
+  assertType<Equal<typeof createPromise, Promise<{ id: number; sku: string }>>>()
+
+  // @ts-expect-error params is required for ordersContract.get
+  void client.get()
+  // @ts-expect-error body.sku must be string
+  void client.create({ body: { sku: 123 } })
+
+  // Implicit path :param inference without params schema + all-optional query schema
+  const optionalQuerySchema: StandardSchemaV1<{ limit?: string }> = {
+    '~standard': {
+      version: 1,
+      vendor: 'types-test',
+      validate: (v) => ({ value: v as { limit?: string } }),
+    },
+  }
+  const implicitContract = defineContract('/v1/tenants/:tenantId', {
+    getSlug: route.get('/items/:slug', { response: orderSchema }),
+    tenantSearch: route.get('/items', { query: optionalQuerySchema, response: orderSchema }),
+  })
+  const implicitClient = createClient(implicitContract, { baseUrl: 'http://x' })
+  void implicitClient.getSlug({ params: { tenantId: 't1', slug: 'ring' } })
+  // @ts-expect-error tenantId and slug are inferred required params from prefix + path
+  void implicitClient.getSlug()
+  // @ts-expect-error missing required slug param
+  void implicitClient.getSlug({ params: { tenantId: 't1' } })
+  // Prefix :tenantId is required, while all-optional query can be omitted!
+  void implicitClient.tenantSearch({ params: { tenantId: 't1' } })
+  void implicitClient.tenantSearch({ params: { tenantId: 't1' }, query: { limit: '10' } })
+
+  // All-optional query with no path params allows 0-arg call OR passing query
+  const searchContract = defineContract('/v1/search', {
+    find: route.get('/', { query: optionalQuerySchema, response: orderSchema }),
+  })
+  const searchClient = createClient(searchContract, { baseUrl: 'http://x' })
+  void searchClient.find()
+  void searchClient.find({ query: { limit: '10' } })
+
+  @Router(implicitContract)
+  class ImplicitController {
+    @Handle(implicitContract.getSlug)
+    getSlug(ctx: ContextOf<typeof implicitContract.getSlug>) {
+      assertType<Equal<typeof ctx.params.tenantId, string>>()
+      assertType<Equal<typeof ctx.params.slug, string>>()
+      return { id: 1, sku: ctx.params.slug }
+    }
+  }
+  void ImplicitController
+
+  const openApiDoc = generateOpenApi([ordersContract], { title: 'Orders', version: '1.0.0' })
+  assertType<Equal<typeof openApiDoc, OpenApiDocument>>()
+
+  const svcOpts: ServiceOptions = {
+    name: 'orders',
+    version: '2.1.0',
+    routes: [TypedOrdersController],
+    contracts: [ordersContract],
+    use: [
+      traceContext(),
+      requestLogger(),
+      cors({ origin: '*' }),
+      bodyLimit({ maxBytes: 1024 }),
+      timeout({ ms: 2000 }),
+      rateLimit({ limit: 100, windowMs: 60_000, store: new MemoryRateLimitStore() }),
+      idempotency({ store: new MemoryIdempotencyStore() }),
+      webhookHmac({ secret: 's', header: 'x-sig' }),
+      problemDetails(),
+    ],
+  }
+  const svc = createService(svcOpts)
+  assertType<Equal<typeof svc, ServiceApp>>()
+  expectType<Logger>(svc.logger)
+  expectType<ProbeController>(svc.probes)
+  const runningPromise = serveService({ ...svcOpts, port: 0 })
+  assertType<Equal<typeof runningPromise, Promise<RunningService>>>()
+
+  expectType<HttpError>(conflict())
+  expectType<HttpError>(payloadTooLarge())
+  expectType<HttpError>(unprocessableContent())
+  expectType<HttpError>(validationError([]))
+  expectType<HttpError>(tooManyRequests(5))
+  expectType<HttpError>(serviceUnavailable())
+  expectType<HttpError>(gatewayTimeout())
+  expectType<ErrorHandler>(problemErrorHandler())
+  expectType<TraceContext | undefined>(getTraceContext())
+  expectType<Logger>(createLogger({ service: 'orders' }))
+  expectType<ServerCloseOptions>({ force: false, timeoutMs: 5_000 })
+  expectType<ProblemDetails>({ type: 'about:blank', title: 'Error', status: 400 })
+  expectType<ServiceClientError>(
+    new ServiceClientError({
+      status: 500,
+      method: 'GET',
+      url: 'http://x',
+      responseHeaders: new Headers(),
+    }),
+  )
 }
 
 void _typeContractsOnly

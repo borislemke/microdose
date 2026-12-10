@@ -5,6 +5,7 @@ import {
   type ErrorHandler,
   type NotFoundHandler,
   type Server,
+  type ServerHardeningOptions,
   defaultNotFound,
   defaultOnError,
 } from './adapters/shared.js'
@@ -18,9 +19,10 @@ export interface AppOptions {
   strictRouting?: boolean
   notFound?: NotFoundHandler
   onError?: ErrorHandler
+  maxBodyBytes?: number
 }
 
-export interface ListenOptions {
+export interface ListenOptions extends ServerHardeningOptions {
   port?: number
   hostname?: string
   runtime?: 'auto' | 'bun' | 'node'
@@ -49,6 +51,7 @@ export function createApp(RootRouter: RouterConstructor, options?: AppOptions): 
   const adapterOptions: AdapterOptions = {
     notFound: options?.notFound ?? defaultNotFound,
     onError: options?.onError ?? defaultOnError,
+    ...(options?.maxBodyBytes !== undefined ? { maxBodyBytes: options.maxBodyBytes } : {}),
   }
 
   const fetch = createWebFetchHandler(router, adapterOptions)
@@ -62,11 +65,31 @@ export function createApp(RootRouter: RouterConstructor, options?: AppOptions): 
       const hostname = listenOptions?.hostname
       const runtimePref = listenOptions?.runtime ?? 'auto'
       const useBun = runtimePref === 'bun' || (runtimePref === 'auto' && typeof Bun !== 'undefined')
+      const hardening: ServerHardeningOptions = {
+        ...(listenOptions?.maxBodyBytes !== undefined
+          ? { maxBodyBytes: listenOptions.maxBodyBytes }
+          : {}),
+        ...(listenOptions?.headersTimeoutMs !== undefined
+          ? { headersTimeoutMs: listenOptions.headersTimeoutMs }
+          : {}),
+        ...(listenOptions?.requestTimeoutMs !== undefined
+          ? { requestTimeoutMs: listenOptions.requestTimeoutMs }
+          : {}),
+        ...(listenOptions?.keepAliveTimeoutMs !== undefined
+          ? { keepAliveTimeoutMs: listenOptions.keepAliveTimeoutMs }
+          : {}),
+        ...(listenOptions?.maxRequestsPerSocket !== undefined
+          ? { maxRequestsPerSocket: listenOptions.maxRequestsPerSocket }
+          : {}),
+        ...(listenOptions?.idleTimeoutSec !== undefined
+          ? { idleTimeoutSec: listenOptions.idleTimeoutSec }
+          : {}),
+      }
 
       if (useBun) {
-        return startBunServer(routes, router, adapterOptions, { port, hostname })
+        return startBunServer(routes, router, adapterOptions, { port, hostname, ...hardening })
       }
-      return startNodeServer(router, adapterOptions, { port, hostname })
+      return startNodeServer(router, adapterOptions, { port, hostname, ...hardening })
     },
   }
 }

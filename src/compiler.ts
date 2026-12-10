@@ -1,5 +1,8 @@
+import { type Context, type HandlerResult, isPayload } from './context.js'
+import { HttpError, validationError } from './errors.js'
 import {
   type AnyMethod,
+  type ContractRouteBinding,
   type HttpMethod,
   INSTANCE_DECORATORS,
   type InstanceDecoratorCollector,
@@ -12,8 +15,205 @@ import {
   type Middleware,
   type RouteHandler,
   composePipeline,
+  isPreflightMiddleware,
 } from './middleware.js'
+import type { ValidationIssue } from './problem_types.js'
+import { validateSchema } from './schema.js'
 import { normalizePath } from './url.js'
+
+const utf8Decoder = new TextDecoder()
+
+function wrapContractHandler(handler: RouteHandler, binding: ContractRouteBinding): RouteHandler {
+  const { operation, validateResponse } = binding
+  const { spec } = operation
+
+  return async (ctx: Context): Promise<HandlerResult> => {
+    const issues: ValidationIssue[] = []
+    const validated: {
+      params?: unknown
+      query?: unknown
+      body?: unknown
+      headers?: unknown
+    } = {}
+
+    if (spec.params) {
+      const res = await validateSchema(spec.params, ctx.params, ['params'])
+      if (res.ok) {
+        validated.params = res.value
+      } else {
+        issues.push(...res.issues)
+      }
+    }
+
+    if (spec.query) {
+      const res = await validateSchema(spec.query, ctx.query, ['query'])
+      if (res.ok) {
+        validated.query = res.value
+      } else {
+        issues.push(...res.issues)
+      }
+    }
+
+    if (spec.headers) {
+      const res = await validateSchema(spec.headers, ctx.headers, ['headers'])
+      if (res.ok) {
+        validated.headers = res.value
+      } else {
+        issues.push(...res.issues)
+      }
+    }
+
+    if (spec.body) {
+      let rawBytes: Uint8Array
+      try {
+        rawBytes = await ctx.rawBody()
+      } catch (err) {
+        if (err instanceof HttpError && err.status === 413) {
+          throw err
+        }
+        throw err
+      }
+
+      if (rawBytes.byteLength === 0) {
+        const res = await validateSchema(spec.body, undefined, ['body'])
+        if (res.ok) {
+          validated.body = res.value
+        } else {
+          issues.push(...res.issues)
+        }
+      } else {
+        let parsedBody: unknown
+        try {
+          parsedBody = await ctx.readJson()
+        } catch (err) {
+          if (err instanceof HttpError && err.status === 413) {
+            throw err
+          }
+          if (issues.length === 0) {
+            throw err
+          }
+          issues.push({ path: ['body'], message: 'Invalid JSON body' })
+          throw validationError(issues)
+        }
+        const res = await validateSchema(spec.body, parsedBody, ['body'])
+        if (res.ok) {
+          validated.body = res.value
+        } else {
+          issues.push(...res.issues)
+        }
+      }
+    }
+
+    if (issues.length > 0) {
+      throw validationError(issues)
+    }
+
+    ctx._applyValidated(validated)
+
+    if (spec.status !== undefined) {
+      ctx.status(spec.status)
+    }
+
+    let result = await handler(ctx)
+
+    if (validateResponse && spec.response) {
+      if (result instanceof Response) {
+        if (
+          result.status >= 200 &&
+          result.status < 300 &&
+          result.status !== 204 &&
+          result.status !== 304
+        ) {
+          const ct = result.headers.get('content-type') ?? ''
+          const rawText = result.body === null ? '' : await result.text()
+          let decoded: unknown
+          if (ct.includes('json')) {
+            try {
+              decoded = rawText.length === 0 ? undefined : JSON.parse(rawText)
+            } catch {
+              throw new HttpError(500, 'Response validation failed', undefined, {
+                code: 'RESPONSE_VALIDATION_ERROR',
+                issues: [{ path: ['response'], message: 'Response body is not valid JSON' }],
+              })
+            }
+          } else {
+            decoded = result.body === null ? undefined : rawText
+          }
+          const checked = await validateSchema(spec.response, decoded, ['response'])
+          if (!checked.ok) {
+            throw new HttpError(500, 'Response validation failed', undefined, {
+              code: 'RESPONSE_VALIDATION_ERROR',
+              issues: checked.issues,
+            })
+          }
+          const headers = new Headers(result.headers)
+          headers.delete('content-length')
+          const nextBody = ct.includes('json')
+            ? (JSON.stringify(checked.value) ?? 'null')
+            : typeof checked.value === 'string'
+              ? checked.value
+              : rawText
+          result = new Response(nextBody, { status: result.status, headers })
+        }
+      } else if (isPayload(result)) {
+        if (
+          result.status >= 200 &&
+          result.status < 300 &&
+          result.status !== 204 &&
+          result.status !== 304
+        ) {
+          const isJson = result.contentType?.includes('json') ?? false
+          let decoded: unknown
+          if (isJson) {
+            const rawText =
+              typeof result.body === 'string'
+                ? result.body
+                : result.body instanceof Uint8Array
+                  ? utf8Decoder.decode(result.body)
+                  : ''
+            try {
+              decoded = rawText.length === 0 ? undefined : JSON.parse(rawText)
+            } catch {
+              throw new HttpError(500, 'Response validation failed', undefined, {
+                code: 'RESPONSE_VALIDATION_ERROR',
+                issues: [{ path: ['response'], message: 'Response body is not valid JSON' }],
+              })
+            }
+          } else {
+            decoded =
+              result.body === null
+                ? undefined
+                : typeof result.body === 'string'
+                  ? result.body
+                  : utf8Decoder.decode(result.body)
+          }
+          const checked = await validateSchema(spec.response, decoded, ['response'])
+          if (!checked.ok) {
+            throw new HttpError(500, 'Response validation failed', undefined, {
+              code: 'RESPONSE_VALIDATION_ERROR',
+              issues: checked.issues,
+            })
+          }
+          if (isJson) {
+            result.body = JSON.stringify(checked.value) ?? 'null'
+            result.byteLength = -1
+          }
+        }
+      } else {
+        const checked = await validateSchema(spec.response, result, ['response'])
+        if (!checked.ok) {
+          throw new HttpError(500, 'Response validation failed', undefined, {
+            code: 'RESPONSE_VALIDATION_ERROR',
+            issues: checked.issues,
+          })
+        }
+        result = checked.value as HandlerResult
+      }
+    }
+
+    return result
+  }
+}
 
 export interface CompiledRoute {
   readonly method: HttpMethod
@@ -112,8 +312,8 @@ function resolveInstanceMetadata(
   return { routes, methodMiddleware }
 }
 
-export function compileRouterTree(
-  RootRouter: RouterConstructor,
+export function compileRouterTrees(
+  RootRouters: readonly RouterConstructor[],
   globalMiddleware: readonly Middleware[] = [],
 ): CompiledRoute[] {
   const compiled: CompiledRoute[] = []
@@ -163,17 +363,20 @@ export function compileRouterTree(
       }
 
       const boundHandler = fn.bind(instance) as RouteHandler
+      const effectiveHandler = route.contract
+        ? wrapContractHandler(boundHandler, route.contract)
+        : boundHandler
       const methodMw = resolved.methodMiddleware.get(route.propertyKey)
       const fullMiddleware =
         methodMw && methodMw.length > 0 ? [...routerMiddleware, ...methodMw] : routerMiddleware
 
       const fullPath = normalizePath(routerPrefix, route.path)
-      const pipeline = composePipeline(fullMiddleware, boundHandler)
+      const pipeline = composePipeline(fullMiddleware, effectiveHandler)
 
       compiled.push({
         method: route.method,
         path: fullPath,
-        rawHandler: boundHandler,
+        rawHandler: effectiveHandler,
         middleware: fullMiddleware,
         pipeline,
       })
@@ -189,6 +392,70 @@ export function compileRouterTree(
     ancestors.delete(RouterClass)
   }
 
-  visit(RootRouter, '', globalMiddleware)
+  for (let i = 0; i < RootRouters.length; i++) {
+    const RootRouter = RootRouters[i]
+    if (RootRouter) {
+      visit(RootRouter, '', globalMiddleware)
+    }
+  }
+
+  // Synthesize OPTIONS routes once across ALL compiled routers for paths protected by
+  // CORS/preflight middleware when no explicit OPTIONS or ALL handler exists on that path.
+  const explicitOptionsPaths = new Set<string>()
+  const preflightPaths = new Map<
+    string,
+    { middleware: readonly Middleware[]; methods: Set<string> }
+  >()
+
+  for (let i = 0; i < compiled.length; i++) {
+    const r = compiled[i]
+    if (!r) continue
+    if (r.method === 'OPTIONS' || r.method === 'ALL') {
+      explicitOptionsPaths.add(r.path)
+      continue
+    }
+    let lastPreflightIdx = -1
+    for (let m = 0; m < r.middleware.length; m++) {
+      const mw = r.middleware[m]
+      if (mw && isPreflightMiddleware(mw)) {
+        lastPreflightIdx = m
+      }
+    }
+    if (lastPreflightIdx === -1) continue
+
+    let entry = preflightPaths.get(r.path)
+    if (!entry) {
+      entry = {
+        middleware: r.middleware.slice(0, lastPreflightIdx + 1),
+        methods: new Set<string>(),
+      }
+      preflightPaths.set(r.path, entry)
+    }
+    entry.methods.add(r.method)
+    if (r.method === 'GET') entry.methods.add('HEAD')
+  }
+
+  for (const [path, info] of preflightPaths) {
+    if (explicitOptionsPaths.has(path)) continue
+    info.methods.add('OPTIONS')
+    const allowHeader = Array.from(info.methods).join(', ')
+    const rawHandler: RouteHandler = (ctx) => ctx.set('allow', allowHeader).empty(204)
+    const pipeline = composePipeline(info.middleware, rawHandler)
+    compiled.push({
+      method: 'OPTIONS',
+      path,
+      rawHandler,
+      middleware: info.middleware,
+      pipeline,
+    })
+  }
+
   return compiled
+}
+
+export function compileRouterTree(
+  RootRouter: RouterConstructor,
+  globalMiddleware: readonly Middleware[] = [],
+): CompiledRoute[] {
+  return compileRouterTrees([RootRouter], globalMiddleware)
 }

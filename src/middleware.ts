@@ -1,48 +1,170 @@
-import { uRequest } from './request'
-import { uResponse } from './response'
-import { IncomingMessage, ServerResponse } from 'http'
+import { type Context, type HandlerResult, type Payload, normalizeResult } from './context.js'
 
-export type NextFunction = (err?: any) => void
+export type NextFunction = () => Promise<Payload | Response>
 
-export interface RequestHandler<Rq extends IncomingMessage = any, Rs extends ServerResponse = any> {
-  (req: uRequest & Rq, res: uResponse & Rs, next?: NextFunction): void
+export type Middleware = (
+  ctx: Context,
+  next: NextFunction,
+) => HandlerResult | Promise<HandlerResult>
+
+export type RouteHandler = (ctx: Context) => HandlerResult | Promise<HandlerResult>
+
+export type CompiledPipeline = (ctx: Context) => Payload | Response | Promise<Payload | Response>
+
+export type SyncPostHook = (
+  ctx: Context,
+  result: Payload | Response,
+) => Payload | Response | Promise<Payload | Response>
+
+export const SYNC_POST_HOOK = Symbol('microdose.syncPostHook')
+
+interface SyncPostHookMiddleware extends Middleware {
+  readonly [SYNC_POST_HOOK]?: SyncPostHook
 }
 
-/**
- * Wraps a function inside an array of middlewares / functions.
- * Eg:
- * middlewares = [
- *   fn1,
- *   fn2
- * ]
- * const fn3
- * const fn4 = wrapMiddleware(middlewares, fn3)
- * fn4 => fn2((...params) => fn1((...params) => fn3(...params)))
- * @param middleware
- * @param originalMethod
- */
-export const wrapMiddleware = (originalMethod: RequestHandler, middleware?: RequestHandler[]): RequestHandler => {
-  if (!middleware || !middleware.length) {
-    return originalMethod
-  }
+export function attachSyncPostHook(mw: Middleware, hook: SyncPostHook): Middleware {
+  ;(mw as { [SYNC_POST_HOOK]?: SyncPostHook })[SYNC_POST_HOOK] = hook
+  return mw
+}
 
-  middleware.reverse()
-  .forEach(_middleware => {
-    const originalHandler = originalMethod
-    originalMethod = (req, res) => {
-      _middleware(req, res, () => {
-        originalHandler(req, res)
-      })
+function getSyncPostHook(mw: Middleware): SyncPostHook | undefined {
+  return (mw as SyncPostHookMiddleware)[SYNC_POST_HOOK]
+}
+
+function wrapBaseHandler(handler: RouteHandler): CompiledPipeline {
+  return (ctx: Context): Payload | Response | Promise<Payload | Response> => {
+    const res = handler(ctx)
+    if (res instanceof Promise) {
+      return res.then((resolved) => normalizeResult(ctx, resolved))
     }
-  })
-
-  return originalMethod
+    return normalizeResult(ctx, res)
+  }
 }
 
-export function uMiddleware<Rq extends IncomingMessage, Rs extends ServerResponse> (...middleware: RequestHandler<Rq, Rs>[]) {
-  return function (target: any, propertyKey: string | symbol, property: PropertyDescriptor): any {
-    property.value = wrapMiddleware(property.value, middleware)
-
-    return property
+function runHooksFrom(
+  hooks: readonly SyncPostHook[],
+  startIdx: number,
+  ctx: Context,
+  initial: Payload | Response,
+): Payload | Response | Promise<Payload | Response> {
+  let current: Payload | Response = initial
+  for (let i = startIdx; i < hooks.length; i++) {
+    const hook = hooks[i]
+    if (!hook) continue
+    const nextRes = hook(ctx, current)
+    if (nextRes instanceof Promise) {
+      const nextStart = i + 1
+      return nextStart < hooks.length
+        ? nextRes.then((resolved) => runHooksFrom(hooks, nextStart, ctx, resolved))
+        : nextRes
+    }
+    current = nextRes
   }
+  return current
+}
+
+function wrapWithSyncPostHooks(
+  inner: CompiledPipeline,
+  hooks: readonly SyncPostHook[],
+): CompiledPipeline {
+  if (hooks.length === 1) {
+    const hook = hooks[0] as SyncPostHook
+    return (ctx: Context): Payload | Response | Promise<Payload | Response> => {
+      const out = inner(ctx)
+      if (out instanceof Promise) {
+        return out.then((resolved) => hook(ctx, resolved))
+      }
+      return hook(ctx, out)
+    }
+  }
+
+  if (hooks.length === 2) {
+    const h0 = hooks[0] as SyncPostHook
+    const h1 = hooks[1] as SyncPostHook
+    return (ctx: Context): Payload | Response | Promise<Payload | Response> => {
+      const out = inner(ctx)
+      if (out instanceof Promise) {
+        return out.then((resolved) => {
+          const r0 = h0(ctx, resolved)
+          if (r0 instanceof Promise) return r0.then((v) => h1(ctx, v))
+          return h1(ctx, r0)
+        })
+      }
+      const r0 = h0(ctx, out)
+      if (r0 instanceof Promise) return r0.then((v) => h1(ctx, v))
+      return h1(ctx, r0)
+    }
+  }
+
+  return (ctx: Context): Payload | Response | Promise<Payload | Response> => {
+    const out = inner(ctx)
+    if (out instanceof Promise) {
+      return out.then((resolved) => runHooksFrom(hooks, 0, ctx, resolved))
+    }
+    return runHooksFrom(hooks, 0, ctx, out)
+  }
+}
+
+function wrapWithAsyncMiddleware(inner: CompiledPipeline, mw: Middleware): CompiledPipeline {
+  return (ctx: Context): Promise<Payload | Response> => {
+    let called = false
+    const next: NextFunction = (): Promise<Payload | Response> => {
+      if (called) {
+        return Promise.reject(new Error('next() called multiple times'))
+      }
+      called = true
+      try {
+        const res = inner(ctx)
+        return res instanceof Promise ? res : Promise.resolve(res)
+      } catch (err) {
+        return Promise.reject(err)
+      }
+    }
+
+    try {
+      const out = mw(ctx, next)
+      if (out instanceof Promise) {
+        return out.then((resolved) => normalizeResult(ctx, resolved))
+      }
+      return Promise.resolve(normalizeResult(ctx, out))
+    } catch (err) {
+      return Promise.reject(err)
+    }
+  }
+}
+
+export function composePipeline(
+  middlewares: readonly Middleware[],
+  handler: RouteHandler,
+): CompiledPipeline {
+  let pipeline = wrapBaseHandler(handler)
+  const len = middlewares.length
+  if (len === 0) {
+    return pipeline
+  }
+
+  // Right-fold from innermost to outermost without mutating the input array.
+  // Collapse consecutive sync post-hooks into a single wrapper (1 .then() on async routes!).
+  let pendingHooks: SyncPostHook[] = []
+
+  for (let i = len - 1; i >= 0; i--) {
+    const mw = middlewares[i]
+    if (!mw) continue
+    const postHook = getSyncPostHook(mw)
+    if (postHook !== undefined) {
+      pendingHooks.push(postHook)
+    } else {
+      if (pendingHooks.length > 0) {
+        pipeline = wrapWithSyncPostHooks(pipeline, pendingHooks)
+        pendingHooks = []
+      }
+      pipeline = wrapWithAsyncMiddleware(pipeline, mw)
+    }
+  }
+
+  if (pendingHooks.length > 0) {
+    pipeline = wrapWithSyncPostHooks(pipeline, pendingHooks)
+  }
+
+  return pipeline
 }

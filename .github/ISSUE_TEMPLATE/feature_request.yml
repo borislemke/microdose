@@ -1,0 +1,44 @@
+name: Feature Request
+description: Propose a new feature or API improvement for microdose
+title: '[Feature]: '
+labels: ['enhancement']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        `microdose` maintains a strict **zero runtime dependencies** (`dependencies: {}`) policy and targets dual-runtime parity across **Bun** and **Node.js**.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What use case or pain point does this feature solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed API
+      description: Show how you envision using this feature in TypeScript.
+      render: typescript
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Describe any workarounds, userland middleware patterns, or alternative API designs you considered.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: impact
+    attributes:
+      label: Architectural alignment
+      options:
+        - label: This feature can be implemented with zero runtime dependencies.
+          required: true
+        - label: This feature works cleanly on both Bun and Node.js.
+          required: true

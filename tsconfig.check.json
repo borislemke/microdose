@@ -1,0 +1,21 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "noEmit": true,
+    "allowJs": true,
+    "checkJs": true,
+    "allowImportingTsExtensions": true,
+    "declaration": false,
+    "sourceMap": false,
+    "inlineSources": false
+  },
+  "include": [
+    "src/**/*.ts",
+    "test/**/*.ts",
+    "example/**/*.ts",
+    "benchmark/servers/microdose.ts",
+    "scripts/**/*.mjs"
+  ],
+  "exclude": ["node_modules", "dist", "dist-test", "benchmark/dist", "benchmark/node_modules"]
+}

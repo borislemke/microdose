@@ -1,0 +1,49 @@
+name: Benchmark Parity
+
+on:
+  pull_request:
+    branches:
+      - master
+      - v2
+    paths:
+      - 'src/**'
+      - 'benchmark/**'
+      - 'package.json'
+      - 'tsconfig.json'
+  workflow_dispatch:
+
+concurrency:
+  group: benchmark-parity-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  parity:
+    name: HTTP Parity Gate (Node + Bun)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install root dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Install benchmark dependencies
+        working-directory: benchmark
+        run: bun install --frozen-lockfile
+
+      - name: Build dist/
+        run: npm run build
+
+      - name: Run 12-server HTTP parity check
+        run: npm run bench:parity

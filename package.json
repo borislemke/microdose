@@ -1,32 +1,23 @@
 {
   "name": "microdose",
-  "version": "0.8.1",
-  "description": "A light-weight TypeScript web framework for Node with minimum external dependencies.",
-  "author": "Boris Lemke <dimaslemek@gmail.com>",
-  "homepage": "https://borislemke.gitbooks.io/microdose/content/",
+  "version": "2.0.0",
+  "description": "A zero-dependency TypeScript HTTP micro-framework for Bun and Node using TC39 Stage 3 decorators.",
+  "author": "Boris Lemke <dimaslemke@gmail.com>",
+  "license": "MIT",
+  "homepage": "https://github.com/borislemke/microdose#readme",
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "keywords": [
-    "framewrok",
+    "framework",
+    "bun",
     "node",
     "typescript",
     "http",
-    "express",
     "decorators"
   ],
-  "main": "dist/index.js",
-  "types": "dist/index.d.ts",
-  "scripts": {
-    "start": "nodemon example/index.ts",
-    "benchmark": "ts-node benchmark/microdose.ts",
-    "rimraf": "rimraf",
-    "clean": "npm run rimraf -- dist",
-    "prebuild": "npm run clean",
-    "build": "tsc -p tsconfig.json",
-    "build:example": "tsc -p tsconfig.example.json",
-    "build:benchmark": "tsc -p tsconfig.benchmark.json",
-    "prepublish": "npm run lint && npm run build",
-    "test": "echo \"Error: no test specified\" && exit 1",
-    "lint": "tslint -p . -c ./tslint.json"
-  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/borislemke/microdose.git"
@@ -34,27 +25,53 @@
   "bugs": {
     "url": "https://github.com/borislemke/microdose/issues"
   },
-  "license": "MIT",
-  "devDependencies": {
-    "@types/body-parser": "^1.17.0",
-    "@types/multer": "^1.3.7",
-    "@types/node": "^10.7.1",
-    "@types/parseurl": "^1.3.1",
-    "@types/uws": "^0.13.2",
-    "body-parser": "^1.18.3",
-    "concurrently": "^3.6.1",
-    "express": "^4.16.3",
-    "koa": "^2.5.2",
-    "multer": "^1.3.1",
-    "nodemon": "^1.18.3",
-    "restify": "^7.2.1",
-    "rimraf": "^2.6.2",
-    "ts-node": "^7.0.1",
-    "tslint": "^5.11.0",
-    "tslint-config-standard": "^7.1.0",
-    "typescript": "^3.0.1"
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
   },
-  "dependencies": {
-    "parseurl": "^1.3.2"
+  "files": [
+    "dist",
+    "LICENSE.md",
+    "README.md",
+    "CHANGELOG.md"
+  ],
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
+  "scripts": {
+    "clean": "rm -rf dist dist-test coverage benchmark/dist *.tgz",
+    "build": "rm -rf dist && tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.check.json --noEmit",
+    "lint": "biome check src test benchmark example scripts",
+    "format": "biome check --write src test benchmark example scripts",
+    "test:bun": "bun test ./test",
+    "test:coverage:bun": "rm -rf coverage && bun test --coverage ./test && bun scripts/check-lcov-threshold.mjs coverage/lcov.info 85 85",
+    "test:node": "rm -rf dist-test && tsc -p tsconfig.test.json && node --test 'dist-test/test/**/*.test.js'",
+    "test:coverage:node": "rm -rf dist-test && tsc -p tsconfig.test.json && node --test --experimental-test-coverage --test-coverage-lines=85 --test-coverage-functions=85 --test-coverage-include='dist-test/src/**/*.js' --test-coverage-exclude='dist-test/src/adapters/bun.js' 'dist-test/test/**/*.test.js'",
+    "test": "bun test ./test && npm run test:node",
+    "check:publint": "publint --strict",
+    "check:attw": "attw --pack --profile esm-only",
+    "check:smoke": "node scripts/smoke-pack.mjs",
+    "check:pkg": "npm run build && npm run check:publint && npm run check:attw && npm run check:smoke",
+    "prepack": "npm run build",
+    "start:example": "bun example/index.ts",
+    "bench:parity": "tsc -p benchmark/tsconfig.json && node benchmark/parity-check.mjs --runtime node && bun benchmark/parity-check.mjs --runtime bun",
+    "bench:node": "node benchmark/run.mjs --runtime node",
+    "bench:bun": "node benchmark/run.mjs --runtime bun",
+    "bench:all": "node benchmark/run.mjs"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@arethetypeswrong/cli": "^0.18.5",
+    "@biomejs/biome": "^1.9.4",
+    "@types/bun": "^1.2.15",
+    "@types/node": "^22.15.0",
+    "publint": "^0.3.25",
+    "typescript": "^5.8.3"
   }
 }

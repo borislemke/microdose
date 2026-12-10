@@ -136,6 +136,18 @@ export function setPayloadHeader(payload: Payload, lowerKey: string, value: stri
   flat[lowerKey] = value
 }
 
+export function deletePayloadHeader(payload: Payload, lowerKey: string): void {
+  const map = payload._headers
+  if (map !== null) {
+    map.delete(lowerKey)
+    return
+  }
+  const flat = payload._flatHeaders
+  if (flat !== null && lowerKey in flat) {
+    delete flat[lowerKey]
+  }
+}
+
 export function retainPayloadHeaders(payload: Payload, retainedSet: ReadonlySet<string>): void {
   const map = payload._headers
   if (map !== null) {

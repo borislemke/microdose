@@ -18,8 +18,10 @@ import {
   idempotency,
   problemDetails,
   rateLimit,
+  securityHeaders,
   timeout,
   webhookHmac,
+  xPoweredBy,
 } from '../src/middleware_entry.js'
 
 describe('Phase 4 — Microservice Resilience & Security Middlewares (microdose/middleware)', () => {
@@ -678,5 +680,298 @@ describe('Phase 4 — Microservice Resilience & Security Middlewares (microdose/
     assert.equal(rUpper.status, 200)
 
     assert.throws(() => webhookHmac({ secret: 's', header: 'x-sig', toleranceSec: -1 }), RangeError)
+    assert.throws(() => webhookHmac({ secret: '', header: 'x-sig' }), /at least one non-empty/)
+    assert.throws(() => webhookHmac({ secret: [], header: 'x-sig' }), /at least one non-empty/)
+    assert.throws(
+      () => webhookHmac({ secret: [undefined, null, ''], header: 'x-sig' }),
+      /at least one non-empty/,
+    )
+  })
+
+  it('webhookHmac supports sparse multi-secret arrays, dynamic async secret resolvers, fail-closed missing secrets, and skip predicates', async () => {
+    const primarySecret = 'meta_app_secret'
+    const secondarySecret = 'meta_ig_secret'
+    const tenantSecrets: Record<string, readonly (string | undefined)[]> = {
+      org1: [primarySecret, undefined],
+      org2: [undefined, secondarySecret],
+      empty: [undefined, ''],
+    }
+    let allowUnsigned = false
+
+    @Router()
+    class DynamicWebhookRouter {
+      @Post('/hooks/:orgId')
+      async receive(ctx: Context) {
+        const body = await ctx.json<{ msg: string }>()
+        return ctx.json({ orgId: ctx.params.orgId, msg: body.msg })
+      }
+    }
+
+    // 1. Static sparse multi-secret array ignores null/undefined/empty slots while keeping valid secrets
+    const staticSparseApp = createApp(DynamicWebhookRouter, {
+      use: [
+        problemDetails(),
+        webhookHmac({
+          secret: [undefined, null, '', primarySecret, secondarySecret],
+          header: 'x-hub-signature-256',
+          prefix: 'sha256=',
+        }),
+      ],
+    })
+
+    const payload = JSON.stringify({ msg: 'hello' })
+    const signBody = (secret: string): string =>
+      `sha256=${createHmac('sha256', secret).update(payload).digest('hex')}`
+
+    const rPrimary = await staticSparseApp.fetch(
+      new Request('http://localhost/hooks/org1', {
+        method: 'POST',
+        headers: { 'x-hub-signature-256': signBody(primarySecret) },
+        body: payload,
+      }),
+    )
+    assert.equal(rPrimary.status, 200)
+
+    const rSecondary = await staticSparseApp.fetch(
+      new Request('http://localhost/hooks/org1', {
+        method: 'POST',
+        headers: { 'x-hub-signature-256': signBody(secondarySecret) },
+        body: payload,
+      }),
+    )
+    assert.equal(rSecondary.status, 200)
+
+    // Length-mismatched signature rejected cleanly
+    const rShortSig = await staticSparseApp.fetch(
+      new Request('http://localhost/hooks/org1', {
+        method: 'POST',
+        headers: { 'x-hub-signature-256': 'sha256=deadbeef' },
+        body: payload,
+      }),
+    )
+    assert.equal(rShortSig.status, 401)
+
+    // 2. Dynamic async resolver + skip predicate
+    const dynamicApp = createApp(DynamicWebhookRouter, {
+      use: [
+        problemDetails(),
+        webhookHmac({
+          header: 'x-hub-signature-256',
+          prefix: 'sha256=',
+          secret: async (ctx) => tenantSecrets[ctx.params.orgId ?? ''],
+          skip: async () => allowUnsigned,
+        }),
+      ],
+    })
+
+    const rOrg1 = await dynamicApp.fetch(
+      new Request('http://localhost/hooks/org1', {
+        method: 'POST',
+        headers: { 'x-hub-signature-256': signBody(primarySecret) },
+        body: payload,
+      }),
+    )
+    assert.equal(rOrg1.status, 200)
+    assert.deepStrictEqual(await rOrg1.json(), { orgId: 'org1', msg: 'hello' })
+
+    const rOrg2 = await dynamicApp.fetch(
+      new Request('http://localhost/hooks/org2', {
+        method: 'POST',
+        headers: { 'x-hub-signature-256': signBody(secondarySecret) },
+        body: payload,
+      }),
+    )
+    assert.equal(rOrg2.status, 200)
+
+    // Wrong tenant secret -> 401
+    const rWrongTenant = await dynamicApp.fetch(
+      new Request('http://localhost/hooks/org2', {
+        method: 'POST',
+        headers: { 'x-hub-signature-256': signBody(primarySecret) },
+        body: payload,
+      }),
+    )
+    assert.equal(rWrongTenant.status, 401)
+
+    // Unconfigured tenant fails closed with 401 WEBHOOK_SECRET_MISSING
+    const rUnconfigured = await dynamicApp.fetch(
+      new Request('http://localhost/hooks/empty', {
+        method: 'POST',
+        headers: { 'x-hub-signature-256': signBody(primarySecret) },
+        body: payload,
+      }),
+    )
+    assert.equal(rUnconfigured.status, 401)
+    const missingSecretBody = (await rUnconfigured.json()) as Record<string, unknown>
+    assert.equal(missingSecretBody.code, 'WEBHOOK_SECRET_MISSING')
+
+    // Unknown tenant returning undefined also fails closed
+    const rUnknown = await dynamicApp.fetch(
+      new Request('http://localhost/hooks/unknown', {
+        method: 'POST',
+        body: payload,
+      }),
+    )
+    assert.equal(rUnknown.status, 401)
+
+    // skip() returning true bypasses signature check cleanly
+    allowUnsigned = true
+    const rSkipped = await dynamicApp.fetch(
+      new Request('http://localhost/hooks/unknown', {
+        method: 'POST',
+        body: payload,
+      }),
+    )
+    assert.equal(rSkipped.status, 200)
+    assert.deepStrictEqual(await rSkipped.json(), { orgId: 'unknown', msg: 'hello' })
+  })
+
+  it('securityHeaders sets OWASP defaults, supports overrides/CSP/Permissions-Policy/Web Response, strips X-Powered-By, and decorates errors', async () => {
+    @Router()
+    class SecRouter {
+      @Get('/ok')
+      ok(ctx: Context) {
+        return ctx.json({ ok: true })
+      }
+
+      @Get('/custom-frame')
+      customFrame(ctx: Context) {
+        return ctx.set('x-frame-options', 'ALLOW-FROM https://trusted.example').text('embed')
+      }
+
+      @Get('/raw')
+      raw() {
+        return new Response('raw', {
+          status: 200,
+          headers: { 'x-powered-by': 'legacy', 'x-frame-options': 'SAMEORIGIN' },
+        })
+      }
+
+      @Get('/fail')
+      fail() {
+        throw unauthorized('denied')
+      }
+    }
+
+    // 1. Default options (including removing x-powered-by from downstream middleware)
+    const defaultApp = createApp(SecRouter, {
+      use: [securityHeaders(), xPoweredBy('microdose')],
+    })
+
+    const rOk = await defaultApp.fetch(new Request('http://localhost/ok'))
+    assert.equal(rOk.status, 200)
+    assert.equal(rOk.headers.get('x-content-type-options'), 'nosniff')
+    assert.equal(rOk.headers.get('x-frame-options'), 'SAMEORIGIN')
+    assert.equal(rOk.headers.get('referrer-policy'), 'no-referrer')
+    assert.equal(
+      rOk.headers.get('strict-transport-security'),
+      'max-age=15552000; includeSubDomains',
+    )
+    assert.equal(rOk.headers.get('cross-origin-opener-policy'), 'same-origin')
+    assert.equal(rOk.headers.get('cross-origin-resource-policy'), 'same-origin')
+    assert.equal(rOk.headers.get('cross-origin-embedder-policy'), null)
+    assert.equal(rOk.headers.get('origin-agent-cluster'), '?1')
+    assert.equal(rOk.headers.get('x-dns-prefetch-control'), 'off')
+    assert.equal(rOk.headers.get('x-download-options'), 'noopen')
+    assert.equal(rOk.headers.get('x-permitted-cross-domain-policies'), 'none')
+    assert.equal(rOk.headers.get('x-xss-protection'), '0')
+    assert.equal(rOk.headers.get('x-powered-by'), null)
+
+    // Route-level header overrides are preserved
+    const rCustom = await defaultApp.fetch(new Request('http://localhost/custom-frame'))
+    assert.equal(rCustom.headers.get('x-frame-options'), 'ALLOW-FROM https://trusted.example')
+    assert.equal(rCustom.headers.get('x-content-type-options'), 'nosniff')
+
+    // Raw Web Response gets defaults, preserves explicit header, and strips x-powered-by
+    const rRaw = await defaultApp.fetch(new Request('http://localhost/raw'))
+    assert.equal(rRaw.headers.get('x-content-type-options'), 'nosniff')
+    assert.equal(rRaw.headers.get('x-frame-options'), 'SAMEORIGIN')
+    assert.equal(rRaw.headers.get('x-powered-by'), null)
+
+    // Error responses ALSO receive security headers via _addErrorPostHook
+    const rErr = await defaultApp.fetch(new Request('http://localhost/fail'))
+    assert.equal(rErr.status, 401)
+    assert.equal(rErr.headers.get('x-content-type-options'), 'nosniff')
+    assert.equal(rErr.headers.get('x-frame-options'), 'SAMEORIGIN')
+
+    // 2. Custom overrides + CSP object + CSP-Report-Only string + Permissions-Policy + COEP + disabling headers
+    const customApp = createApp(SecRouter, {
+      use: [
+        securityHeaders({
+          xFrameOptions: 'DENY',
+          xXssProtection: '1; mode=block',
+          referrerPolicy: 'strict-origin-when-cross-origin',
+          crossOriginEmbedderPolicy: true,
+          strictTransportSecurity: false,
+          xDnsPrefetchControl: '  ',
+          removePoweredBy: false,
+          contentSecurityPolicy: {
+            defaultSrc: ["'self'"],
+            scriptSrc: ["'self'", 'https://cdn.example.com'],
+            baseUri: "'none'",
+            upgradeInsecureRequests: [],
+          },
+          contentSecurityPolicyReportOnly: "default-src 'none'",
+          permissionsPolicy: {
+            camera: false,
+            fullscreen: true,
+            geolocation: ['self', 'https://maps.example.com'],
+            microphone: ['none'],
+            autoplay: ['*'],
+            usb: '()',
+          },
+        }),
+        xPoweredBy('microdose'),
+      ],
+    })
+
+    const rCustomCfg = await customApp.fetch(new Request('http://localhost/ok'))
+    assert.equal(rCustomCfg.headers.get('x-frame-options'), 'DENY')
+    assert.equal(rCustomCfg.headers.get('x-xss-protection'), '1; mode=block')
+    assert.equal(rCustomCfg.headers.get('referrer-policy'), 'strict-origin-when-cross-origin')
+    assert.equal(rCustomCfg.headers.get('cross-origin-embedder-policy'), 'require-corp')
+    assert.equal(rCustomCfg.headers.get('strict-transport-security'), null)
+    assert.equal(rCustomCfg.headers.get('x-dns-prefetch-control'), null)
+    assert.equal(rCustomCfg.headers.get('x-powered-by'), 'microdose')
+    assert.equal(
+      rCustomCfg.headers.get('content-security-policy'),
+      "default-src 'self'; script-src 'self' https://cdn.example.com; base-uri 'none'; upgrade-insecure-requests",
+    )
+    assert.equal(
+      rCustomCfg.headers.get('content-security-policy-report-only'),
+      "default-src 'none'",
+    )
+    assert.equal(
+      rCustomCfg.headers.get('permissions-policy'),
+      'camera=(), fullscreen=*, geolocation=(self "https://maps.example.com"), microphone=(), autoplay=*, usb=()',
+    )
+
+    // 3. Full no-op when all headers disabled and removePoweredBy: false
+    const noopApp = createApp(SecRouter, {
+      use: [
+        securityHeaders({
+          crossOriginEmbedderPolicy: false,
+          crossOriginOpenerPolicy: false,
+          crossOriginResourcePolicy: false,
+          originAgentCluster: false,
+          referrerPolicy: false,
+          strictTransportSecurity: false,
+          xContentTypeOptions: false,
+          xDnsPrefetchControl: false,
+          xDownloadOptions: false,
+          xFrameOptions: false,
+          xPermittedCrossDomainPolicies: false,
+          xXssProtection: false,
+          contentSecurityPolicy: false,
+          contentSecurityPolicyReportOnly: false,
+          permissionsPolicy: false,
+          removePoweredBy: false,
+        }),
+      ],
+    })
+    const rNoop = await noopApp.fetch(new Request('http://localhost/ok'))
+    assert.equal(rNoop.status, 200)
+    assert.equal(rNoop.headers.get('x-content-type-options'), null)
+    assert.equal(rNoop.headers.get('x-frame-options'), null)
   })
 })

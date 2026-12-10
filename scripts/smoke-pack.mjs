@@ -84,7 +84,9 @@ import {
   idempotency,
   problemDetails,
   rateLimit,
+  securityHeaders,
   timeout,
+  webhookHmac,
 } from 'microdose/middleware'
 import { generateOpenApi } from 'microdose/openapi'
 
@@ -229,10 +231,16 @@ const service = createService({
   shutdown: { signals: false },
   use: [
     cors(),
+    securityHeaders({ xFrameOptions: 'DENY' }),
     bodyLimit({ maxBytes: 1024 }),
     timeout({ ms: 5000 }),
     rateLimit({ limit: 50, windowMs: 60_000 }),
     idempotency(),
+    webhookHmac({
+      header: 'x-smoke-sig',
+      secret: async () => ['smoke-secret-1', undefined],
+      skip: (ctx) => ctx.get('x-smoke-sig') === null,
+    }),
     problemDetails(),
   ],
 })
@@ -250,6 +258,14 @@ try {
   assertEqual(openapiRes.status, 200, 'openapi status')
   const openapiJson = (await openapiRes.json()) as { openapi: string }
   assertEqual(openapiJson.openapi, '3.1.0', 'mounted openapi version')
+
+  const secRes = await fetch(\`\${running.url}/v1/orders\`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ sku: '' }),
+  })
+  assertEqual(secRes.headers.get('x-content-type-options'), 'nosniff', 'security header nosniff')
+  assertEqual(secRes.headers.get('x-frame-options'), 'DENY', 'security header x-frame-options')
 
   const client = createClient(ordersContract, {
     baseUrl: running.url,

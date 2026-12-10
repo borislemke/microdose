@@ -101,12 +101,16 @@ import {
 import {
   MemoryIdempotencyStore,
   MemoryRateLimitStore,
+  type SecurityHeadersOptions,
+  type WebhookHmacOptions,
+  type WebhookHmacSecretResolver,
   bodyLimit,
   cors,
   idempotency,
   problemDetails,
   rateLimit,
   requestLogger,
+  securityHeaders,
   timeout,
   traceContext,
   webhookHmac,
@@ -498,7 +502,22 @@ function _typeContractsOnly(): void {
       timeout({ ms: 2000 }),
       rateLimit({ limit: 100, windowMs: 60_000, store: new MemoryRateLimitStore() }),
       idempotency({ store: new MemoryIdempotencyStore() }),
+      securityHeaders({
+        xFrameOptions: 'DENY',
+        referrerPolicy: 'strict-origin-when-cross-origin',
+        contentSecurityPolicy: { defaultSrc: ["'self'"] },
+        permissionsPolicy: { camera: false, geolocation: ['self'] },
+      }),
       webhookHmac({ secret: 's', header: 'x-sig' }),
+      webhookHmac({
+        secret: ['s1', undefined, null],
+        header: 'x-sig',
+        skip: () => false,
+      }),
+      webhookHmac({
+        secret: async () => ['s1', 's2'],
+        header: 'x-sig',
+      }),
       problemDetails(),
     ],
   }
@@ -521,6 +540,20 @@ function _typeContractsOnly(): void {
   expectType<Logger>(createLogger({ service: 'orders' }))
   expectType<ServerCloseOptions>({ force: false, timeoutMs: 5_000 })
   expectType<ProblemDetails>({ type: 'about:blank', title: 'Error', status: 400 })
+  const secOpts: SecurityHeadersOptions = {
+    xContentTypeOptions: 'nosniff',
+    strictTransportSecurity: false,
+    removePoweredBy: true,
+  }
+  expectType<SecurityHeadersOptions>(secOpts)
+  const resolver: WebhookHmacSecretResolver = async () => ['a', undefined]
+  const hmacOpts: WebhookHmacOptions = { secret: resolver, header: 'x-hub-signature-256' }
+  expectType<WebhookHmacOptions>(hmacOpts)
+  // @ts-expect-error xFrameOptions must be boolean or string
+  securityHeaders({ xFrameOptions: 123 })
+  // @ts-expect-error exactOptionalPropertyTypes disallows explicit undefined for removePoweredBy
+  const badSecOpts: SecurityHeadersOptions = { removePoweredBy: undefined }
+  expectType<SecurityHeadersOptions>(badSecOpts)
   expectType<ServiceClientError>(
     new ServiceClientError({
       status: 500,

@@ -137,8 +137,22 @@ export {
   type RateLimitStore,
   rateLimit,
 } from './middlewares/rate_limit.js'
+export {
+  type ContentSecurityPolicyDirectives,
+  type ContentSecurityPolicyValue,
+  type PermissionsPolicyDirectives,
+  type PermissionsPolicyValue,
+  type SecurityHeaderValue,
+  type SecurityHeadersOptions,
+  securityHeaders,
+} from './middlewares/security_headers.js'
 export { type TimeoutOptions, timeout } from './middlewares/timeout.js'
-export { type WebhookHmacOptions, webhookHmac } from './middlewares/webhook_hmac.js'
+export {
+  type WebhookHmacOptions,
+  type WebhookHmacSecretResolver,
+  type WebhookHmacSecretValue,
+  webhookHmac,
+} from './middlewares/webhook_hmac.js'
 export { xPoweredBy } from './middlewares/x_powered_by.js'
 export { type AcceptSpec, negotiateAccept, parseAccept } from './negotiate.js'
 export {

@@ -9,7 +9,7 @@
 | `microdose` | Bun & Node | Complete server core, `createService`, `serveService`, decorators (`@Router`, `@Handle`, `@Get`..`@All`, `@Use`), contracts, client, OpenAPI, middlewares |
 | `microdose/client` | **Browser, Edge, Bun, Node (0 `node:*` imports)** | `defineContract`, `route.*`, `createClient`, `ServiceClientError`, Standard Schema v1 helpers & types |
 | `microdose/openapi` | **Browser, Edge, Bun, Node (0 `node:*` imports)** | `generateOpenApi` (OpenAPI 3.1.0 via Standard JSON Schema v1) |
-| `microdose/middleware` | Bun & Node | `bodyLimit`, `timeout`, `cors`, `rateLimit`, `idempotency`, `webhookHmac`, `problemDetails`, `traceContext`, `requestLogger`, `etag`, `xPoweredBy` |
+| `microdose/middleware` | Bun & Node | `bodyLimit`, `timeout`, `cors`, `securityHeaders`, `rateLimit`, `idempotency`, `webhookHmac`, `problemDetails`, `traceContext`, `requestLogger`, `etag`, `xPoweredBy` |
 
 ---
 
@@ -140,8 +140,9 @@ await serveService({
 - `bodyLimit({ maxBytes })` — Rejects oversized requests with `413` while caching `ctx.rawBody()` so downstream `ctx.json()` stays readable.
 - `timeout({ ms })` — Links an abort controller into `ctx.signal` and returns `504 Gateway Timeout` on expiry without unhandled rejections.
 - `cors({ origin, credentials, methods, allowedHeaders, exposedHeaders, maxAge })` — Automatically synthesizes `OPTIONS` preflight routes so browsers never hit `405 Method Not Allowed`.
+- `securityHeaders({ xContentTypeOptions, xFrameOptions, referrerPolicy, strictTransportSecurity, contentSecurityPolicy, permissionsPolicy, removePoweredBy, ... })` — Sets OWASP-aligned HTTP security headers on both success and error responses while preserving route-level overrides and stripping `X-Powered-By` by default.
 - `rateLimit({ limit, windowMs, key, store, skip })` — Emits standard `RateLimit-*` + `Retry-After` headers; defaults to bounded `MemoryRateLimitStore` (`maxEntries: 10_000`), pluggable with Redis via `RateLimitStore`.
 - `idempotency({ header, ttlMs, methods, store, requireKey, keyPrefix })` — SHA-256 request body fingerprinting (`409` on payload mismatch or concurrent in-flight duplicate), replays cached responses with `Idempotency-Replayed: true`, releases keys on 5xx errors; pluggable via `IdempotencyStore`.
-- `webhookHmac({ secret, header, algorithm, encoding, prefix, timestampHeader, toleranceSec, buildPayload })` — Constant-time raw-body HMAC verification supporting multi-secret key rotation and replay-window timestamps without consuming `ctx.json()`.
+- `webhookHmac({ secret, header, algorithm, encoding, prefix, timestampHeader, toleranceSec, buildPayload, skip })` — Constant-time raw-body HMAC verification supporting single secrets, sparse multi-secret arrays, async per-request secret resolvers, replay-window timestamps, and `skip` predicates without consuming `ctx.json()`.
 
 See the runnable two-service example in [`example/microservice/`](../example/microservice/).

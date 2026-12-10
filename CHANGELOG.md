@@ -6,6 +6,19 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-10
+
+Additive security & webhook middleware release — 100% backwards-compatible with `v2.1.0`.
+
+### Added
+
+- **`securityHeaders()` Middleware (`microdose/middleware` & `microdose`)**:
+  - Zero-dependency HTTP security headers middleware with OWASP-aligned defaults (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Strict-Transport-Security`, `Cross-Origin-Opener-Policy`, `Cross-Origin-Resource-Policy`, `Origin-Agent-Cluster`, `X-DNS-Prefetch-Control`, `X-Download-Options`, `X-Permitted-Cross-Domain-Policies`, `X-XSS-Protection`, plus opt-in `Cross-Origin-Embedder-Policy`, `Content-Security-Policy`, `Content-Security-Policy-Report-Only`, and `Permissions-Policy`).
+  - Supports structured camelCase directive maps or raw strings for CSP and `Permissions-Policy`, strips `X-Powered-By` by default (`removePoweredBy`), preserves route-level header overrides, pre-compiles header tuples once at boot, and decorates both normal and thrown error responses.
+- **Dynamic & Sparse Multi-Secret `webhookHmac()` Support**:
+  - Extended `webhookHmac({ secret, skip })` to accept sparse optional secret arrays (`readonly (string | null | undefined)[]` such as `[process.env.PRIMARY_SECRET, process.env.SECONDARY_SECRET]`), async per-request secret resolvers (`WebhookHmacSecretResolver` for multi-tenant secrets and live rotation), and a `skip(ctx)` predicate.
+  - Fails closed with `401 Unauthorized` (`WEBHOOK_SECRET_MISSING`) whenever a dynamic resolver yields no active secrets, and performs constant-time dummy verification even on signature length mismatches.
+
 ## [2.1.0] - 2026-12-10
 
 Production-ready, zero-dependency, contract-first microservice expansion — 100% additive and backwards-compatible with `v2.0.0`.
@@ -115,7 +128,8 @@ Complete ground-up rewrite of `microdose` for modern TypeScript, **Bun 1.3+**, a
 
 - Initial MIT-licensed TypeScript HTTP micro-framework for Node.js with decorator routing and `parseurl` integration (`815ee8e`, `14dbc02`).
 
-[Unreleased]: https://github.com/borislemke/microdose/compare/v2.1.0...HEAD
+[Unreleased]: https://github.com/borislemke/microdose/compare/v2.2.0...HEAD
+[2.2.0]: https://github.com/borislemke/microdose/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/borislemke/microdose/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/borislemke/microdose/compare/3938907...v2
 [0.8.1]: https://github.com/borislemke/microdose/commit/a0d03fd

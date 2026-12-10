@@ -457,9 +457,10 @@ Production-ready microservice bootstrap returning a [`ServiceApp`](../src/servic
 - `bodyLimit({ maxBytes, message? })`
 - `timeout({ ms, message? })`
 - `cors({ origin?, methods?, allowedHeaders?, exposedHeaders?, credentials?, maxAge? })`
+- `securityHeaders({ xContentTypeOptions?, xFrameOptions?, referrerPolicy?, strictTransportSecurity?, crossOriginOpenerPolicy?, crossOriginResourcePolicy?, crossOriginEmbedderPolicy?, originAgentCluster?, xDnsPrefetchControl?, xDownloadOptions?, xPermittedCrossDomainPolicies?, xXssProtection?, contentSecurityPolicy?, contentSecurityPolicyReportOnly?, permissionsPolicy?, removePoweredBy? })`
 - `rateLimit({ limit, windowMs, key?, store?, skip?, message? })` + `MemoryRateLimitStore`
 - `idempotency({ header?, ttlMs?, methods?, store?, requireKey?, keyPrefix? })` + `MemoryIdempotencyStore`
-- `webhookHmac({ secret, header, algorithm?, encoding?, prefix?, timestampHeader?, toleranceSec?, buildPayload? })`
+- `webhookHmac({ secret, header, algorithm?, encoding?, prefix?, timestampHeader?, toleranceSec?, buildPayload?, skip? })` — supports single secret, sparse multi-secret arrays (`readonly (string | null | undefined)[]`), or async per-request `WebhookHmacSecretResolver` functions
 - `problemDetails(options?)`, `traceContext(options?)`, `requestLogger(options?)`, `etag(options?)`, `xPoweredBy(value?)`
 
 For full usage patterns and Kubernetes deployment guidance, see **[docs/microservices.md](./microservices.md)**.

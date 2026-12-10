@@ -13,7 +13,7 @@ A **microservice-centric TypeScript framework** for **Bun 1.3+** and **Node 22+*
 - **Minimal setup, zero ceremony**: No DI containers, no module boilerplate, no codegen, no `experimentalDecorators`. Define routes with standard TC39 Stage 3 decorators (`@Router`, `@Handle`, `@Get`, `@Post`, `@Use`) and start lean with `serve()` or production-hardened with `serveService()`.
 - **Zero runtime dependencies** (`"dependencies": {}`): Smaller container images, instant cold starts, and minimal supply-chain surface — verified with `publint` and `attw`.
 - **Contract-first RPC & OpenAPI 3.1**: Share `defineContract()` schemas (any **Standard Schema v1** library: Zod, Valibot, ArkType, Yup, Typia) across `@Handle(op)` server validation, browser/edge-safe `microdose/client` (`createClient` with retries, timeouts, auto-`traceparent`), and `microdose/openapi` (`generateOpenApi`).
-- **Production microservice rails out of the box**: `createService()` / `serveService()` adds `/healthz`, cached deduplicated `/readyz`, `/startupz`, `SIGTERM`/`SIGINT` graceful HTTP drain, `onStart`/`onReady`/`onShutdown` lifecycle hooks, W3C `traceparent` + `AsyncLocalStorage`, NDJSON structured logging, RFC 9457 `application/problem+json`, and `microdose/middleware` (`bodyLimit`, `timeout`, `cors`, `rateLimit`, `idempotency`, `webhookHmac`).
+- **Production microservice rails out of the box**: `createService()` / `serveService()` adds `/healthz`, cached deduplicated `/readyz`, `/startupz`, `SIGTERM`/`SIGINT` graceful HTTP drain, `onStart`/`onReady`/`onShutdown` lifecycle hooks, W3C `traceparent` + `AsyncLocalStorage`, NDJSON structured logging, RFC 9457 `application/problem+json`, and `microdose/middleware` (`bodyLimit`, `timeout`, `cors`, `securityHeaders`, `rateLimit`, `idempotency`, `webhookHmac`).
 - **Minimal runtime overhead & tiny footprint**: Compiles routes AOT to `Bun.serve({ routes })` on Bun and writes directly to `node:http` on Node, keeping latency and RSS close to raw runtime servers (~70–84 MB RSS on Bun).
 - **Lean by default, opt-in HTTP primitives**: Keep `createApp()` / `serve()` ultra-lean when you want raw HTTP speed, or use `createService()` / `serveService()` when you want full production microservice defaults.
 
@@ -144,7 +144,7 @@ See the full **[Production Microservices Guide](./docs/microservices.md)** and r
 `microdose` ships lean on `createApp()` and composable across both `createApp()` and `createService()`:
 
 - **HTTP primitives**: `etag({ weak, retainedHeaders })`, `xPoweredBy('microdose')`
-- **Resilience & security**: `bodyLimit`, `timeout`, `cors`, `rateLimit`, `idempotency`, `webhookHmac`
+- **Resilience & security**: `bodyLimit`, `timeout`, `cors`, `securityHeaders`, `rateLimit`, `idempotency`, `webhookHmac`
 - **Observability & errors**: `traceContext`, `requestLogger`, `problemDetails`
 
 ### Isolation, In-Process Testing (`app.fetch()`), & Error Handling

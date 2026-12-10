@@ -147,18 +147,59 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
-function mergeSignals(
+function createTimeoutError(timeoutMs: number): Error {
+  const message = `Request timed out after ${timeoutMs}ms`
+  if (typeof DOMException === 'function') {
+    return new DOMException(message, 'TimeoutError')
+  }
+  const err = new Error(message)
+  err.name = 'TimeoutError'
+  return err
+}
+
+function createAttemptSignal(
   callerSignal: AbortSignal | undefined,
   timeoutMs: number | undefined,
-): AbortSignal | undefined {
-  const timeoutSignal =
-    timeoutMs !== undefined && timeoutMs > 0 && Number.isFinite(timeoutMs)
-      ? AbortSignal.timeout(timeoutMs)
-      : undefined
-  if (callerSignal && timeoutSignal) {
-    return AbortSignal.any([callerSignal, timeoutSignal])
+): { signal: AbortSignal | undefined; cleanup: () => void } {
+  const hasTimeout = timeoutMs !== undefined && timeoutMs > 0 && Number.isFinite(timeoutMs)
+  if (!hasTimeout) {
+    return { signal: callerSignal, cleanup: () => {} }
   }
-  return callerSignal ?? timeoutSignal
+
+  const controller = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let onCallerAbort: (() => void) | undefined
+
+  const cleanup = (): void => {
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      timer = undefined
+    }
+    if (callerSignal && onCallerAbort) {
+      callerSignal.removeEventListener('abort', onCallerAbort)
+      onCallerAbort = undefined
+    }
+  }
+
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort(callerSignal.reason)
+      return { signal: controller.signal, cleanup }
+    }
+    onCallerAbort = () => {
+      cleanup()
+      controller.abort(callerSignal.reason)
+    }
+    callerSignal.addEventListener('abort', onCallerAbort, { once: true })
+  }
+
+  timer = setTimeout(() => {
+    timer = undefined
+    cleanup()
+    controller.abort(createTimeoutError(timeoutMs))
+  }, timeoutMs)
+
+  return { signal: controller.signal, cleanup }
 }
 
 async function decodeErrorResponse(
@@ -305,69 +346,78 @@ async function resolveOperationCall(
   let lastError: unknown
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    const signal = mergeSignals(callOpts?.signal, effectiveTimeoutMs)
-    const init: RequestInit = {
-      method,
-      headers,
-      ...(serializedBody !== undefined ? { body: serializedBody } : {}),
-      ...(signal !== undefined ? { signal } : {}),
-    }
+    let retryDelayMs: number | null = null
+    const { signal, cleanup } = createAttemptSignal(callOpts?.signal, effectiveTimeoutMs)
 
-    let res: Response
     try {
-      res = await fetchImpl(url, init)
-    } catch (err) {
-      lastError = err
-      if (callOpts?.signal?.aborted || attempt >= maxAttempts) {
-        throw err
+      const init: RequestInit = {
+        method,
+        headers,
+        ...(serializedBody !== undefined ? { body: serializedBody } : {}),
+        ...(signal !== undefined ? { signal } : {}),
       }
-      const jitterMs = Math.random() * Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1))
-      await sleep(jitterMs, callOpts?.signal)
-      continue
-    }
 
-    if (!res.ok) {
-      if (attempt < maxAttempts && retryStatuses.has(res.status)) {
-        void res.body?.cancel().catch(() => {})
-        const retryAfter = parseRetryAfterMs(res.headers.get('retry-after'), maxDelayMs)
-        const delayMs =
-          retryAfter ?? Math.random() * Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1))
-        await sleep(delayMs, callOpts?.signal)
-        continue
+      let res: Response | undefined
+      try {
+        res = await fetchImpl(url, init)
+      } catch (err) {
+        lastError = err
+        if (callOpts?.signal?.aborted || attempt >= maxAttempts) {
+          throw err
+        }
+        retryDelayMs = Math.random() * Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1))
       }
-      throw await decodeErrorResponse(res, method, url)
-    }
 
-    if (res.status === 204 || res.status === 205 || res.status === 304 || method === 'HEAD') {
-      return undefined
-    }
+      if (res !== undefined) {
+        if (!res.ok) {
+          if (attempt < maxAttempts && retryStatuses.has(res.status)) {
+            void res.body?.cancel().catch(() => {})
+            const retryAfter = parseRetryAfterMs(res.headers.get('retry-after'), maxDelayMs)
+            retryDelayMs =
+              retryAfter ?? Math.random() * Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1))
+          } else {
+            throw await decodeErrorResponse(res, method, url)
+          }
+        } else {
+          if (res.status === 204 || res.status === 205 || res.status === 304 || method === 'HEAD') {
+            return undefined
+          }
 
-    const ct = res.headers.get('content-type') ?? ''
-    let data: unknown
-    if (ct.includes('json')) {
-      const rawText = await res.text()
-      data = rawText.length === 0 ? undefined : (JSON.parse(rawText) as unknown)
-    } else if (res.headers.get('content-length') === '0' && !ct.startsWith('text/')) {
-      return undefined
-    } else {
-      data = await res.text()
-    }
+          const ct = res.headers.get('content-type') ?? ''
+          let data: unknown
+          if (ct.includes('json')) {
+            const rawText = await res.text()
+            data = rawText.length === 0 ? undefined : (JSON.parse(rawText) as unknown)
+          } else if (res.headers.get('content-length') === '0' && !ct.startsWith('text/')) {
+            return undefined
+          } else {
+            data = await res.text()
+          }
 
-    if (options.validateResponse && op.spec.response) {
-      const checked = await validateSchema(op.spec.response, data, ['response'])
-      if (!checked.ok) {
-        throw new ServiceClientError({
-          status: res.status,
-          method,
-          url,
-          responseHeaders: res.headers,
-          message: `Response schema validation failed: ${checked.issues[0]?.message ?? 'invalid response'}`,
-        })
+          if (options.validateResponse && op.spec.response) {
+            const checked = await validateSchema(op.spec.response, data, ['response'])
+            if (!checked.ok) {
+              throw new ServiceClientError({
+                status: res.status,
+                method,
+                url,
+                responseHeaders: res.headers,
+                message: `Response schema validation failed: ${checked.issues[0]?.message ?? 'invalid response'}`,
+              })
+            }
+            return checked.value
+          }
+
+          return data
+        }
       }
-      return checked.value
+    } finally {
+      cleanup()
     }
 
-    return data
+    if (retryDelayMs !== null) {
+      await sleep(retryDelayMs, callOpts?.signal)
+    }
   }
 
   throw lastError

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
+import { setAmbientTraceProvider } from '../src/ambient_trace.js'
 import {
   type Context,
   Get,
@@ -156,5 +157,48 @@ describe('Phase 3 — W3C Trace Context & AsyncLocalStorage', () => {
     assert.equal(res.headers.get('x-request-id'), null)
     const body = (await res.json()) as { reqId: string }
     assert.ok(body.reqId.length > 0)
+  })
+
+  it('re-registers ambient trace provider automatically if previously cleared', async () => {
+    const pingContract = defineContract('/ping', {
+      check: route.get('/', {
+        response: passthrough<{ traceparent: string | null }>(),
+      }),
+    })
+
+    const client = createClient(pingContract, {
+      baseUrl: 'http://ping.internal',
+      fetch: async (_input, init) => {
+        const hdrs = new Headers(init?.headers)
+        return Response.json({ traceparent: hdrs.get('traceparent') })
+      },
+    })
+
+    @Router()
+    class RecoverRouter {
+      @Get('/recover')
+      async recover(ctx: Context) {
+        const downstream = await client.check()
+        return ctx.json({ downstream })
+      }
+    }
+
+    const app = createApp(RecoverRouter, { use: [traceContext()] })
+
+    // Simulate another module/test clearing the ambient trace provider after traceContext() was created
+    setAmbientTraceProvider(undefined)
+
+    const traceId = '4bf92f3577b34da6a3ce929d0e0e4736'
+    const res = await app.fetch(
+      new Request('http://localhost/recover', {
+        headers: { traceparent: `00-${traceId}-00f067aa0ba902b7-01` },
+      }),
+    )
+    assert.equal(res.status, 200)
+    const body = (await res.json()) as { downstream: { traceparent: string | null } }
+    assert.ok(
+      body.downstream.traceparent?.startsWith(`00-${traceId}-`),
+      'traceContext() must re-register the ambient trace provider when cleared',
+    )
   })
 })

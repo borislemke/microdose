@@ -120,8 +120,7 @@ function defaultServiceNotFound(ctx: Context): Payload {
 function delay(ms: number): Promise<void> {
   if (ms <= 0) return Promise.resolve()
   return new Promise<void>((resolve) => {
-    const timer = setTimeout(resolve, ms)
-    timer.unref?.()
+    setTimeout(resolve, ms)
   })
 }
 
@@ -343,7 +342,6 @@ export function createService(options: ServiceOptions): ServiceApp {
             logger.error('service_shutdown_timeout', { reason, forceExitTimeoutMs: forceExitMs })
             resolve()
           }, forceExitMs)
-          timer.unref?.()
         })
         try {
           await Promise.race([runTeardown(), ceiling])

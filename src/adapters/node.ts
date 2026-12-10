@@ -254,7 +254,12 @@ function resolveNodeContentLength(payload: Payload): string {
   return String(body.byteLength)
 }
 
-function writePayloadToNode(res: ServerResponse, payload: Payload, isHead: boolean): void {
+function writePayloadToNode(
+  res: ServerResponse,
+  payload: Payload,
+  isHead: boolean,
+  isClosing: boolean,
+): void {
   if (res.writableEnded || res.destroyed) return
 
   const status = payload.status
@@ -266,13 +271,23 @@ function writePayloadToNode(res: ServerResponse, payload: Payload, isHead: boole
     const flat = payload._flatHeaders
     if (flat === null) {
       if (noBodyStatus) {
-        res.writeHead(status)
+        if (isClosing) {
+          res.writeHead(status, { connection: 'close' })
+        } else {
+          res.writeHead(status)
+        }
         res.end()
         return
       }
       const ct = payload.contentType
       const cl = resolveNodeContentLength(payload)
-      if (ct !== null) {
+      if (isClosing) {
+        if (ct !== null) {
+          res.writeHead(status, { 'content-type': ct, 'content-length': cl, connection: 'close' })
+        } else {
+          res.writeHead(status, { 'content-length': cl, connection: 'close' })
+        }
+      } else if (ct !== null) {
         res.writeHead(status, { 'content-type': ct, 'content-length': cl })
       } else {
         res.writeHead(status, { 'content-length': cl })
@@ -292,6 +307,9 @@ function writePayloadToNode(res: ServerResponse, payload: Payload, isHead: boole
       if (flat['content-length'] === undefined) {
         flat['content-length'] = resolveNodeContentLength(payload)
       }
+    }
+    if (isClosing) {
+      flat.connection = 'close'
     }
 
     res.writeHead(status, flat)
@@ -317,6 +335,9 @@ function writePayloadToNode(res: ServerResponse, payload: Payload, isHead: boole
       outHeaders['content-length'] = resolveNodeContentLength(payload)
     }
   }
+  if (isClosing) {
+    outHeaders.connection = 'close'
+  }
 
   res.writeHead(status, outHeaders)
   if (isHead || noBodyStatus || payload.body === null) {
@@ -330,6 +351,7 @@ async function writeWebResponseToNode(
   res: ServerResponse,
   webRes: Response,
   isHead: boolean,
+  isClosing: boolean,
 ): Promise<void> {
   if (res.writableEnded || res.destroyed) return
 
@@ -348,6 +370,10 @@ async function writeWebResponseToNode(
     }
   })
 
+  if (isClosing) {
+    outHeaders.connection = 'close'
+  }
+
   if (isHead || noBodyStatus || webRes.body === null) {
     if (webRes.body !== null) {
       void webRes.body.cancel().catch(() => {})
@@ -365,14 +391,19 @@ async function writeWebResponseToNode(
   res.end(buf)
 }
 
-function writeResultToNode(res: ServerResponse, result: Payload | Response, isHead: boolean): void {
+function writeResultToNode(
+  res: ServerResponse,
+  result: Payload | Response,
+  isHead: boolean,
+  isClosing: boolean,
+): void {
   if (isPayload(result)) {
-    writePayloadToNode(res, result, isHead)
+    writePayloadToNode(res, result, isHead, isClosing)
     return
   }
-  void writeWebResponseToNode(res, result, isHead).catch(() => {
+  void writeWebResponseToNode(res, result, isHead, isClosing).catch(() => {
     if (!res.writableEnded && !res.destroyed) {
-      res.writeHead(500)
+      res.writeHead(500, isClosing ? { connection: 'close' } : undefined)
       res.end()
     }
   })
@@ -384,21 +415,22 @@ function handleNodeError(
   res: ServerResponse,
   isHead: boolean,
   options: AdapterOptions,
+  getClosing: () => boolean,
 ): void {
   const errOut = runSafeErrorHandler(options.onError, err, ctx)
   if (errOut instanceof Promise) {
     errOut.then(
-      (resolved) => writeResultToNode(res, resolved, isHead),
+      (resolved) => writeResultToNode(res, resolved, isHead, getClosing()),
       () => {
         if (!res.writableEnded && !res.destroyed) {
-          res.writeHead(500)
+          res.writeHead(500, getClosing() ? { connection: 'close' } : undefined)
           res.end()
         }
       },
     )
     return
   }
-  writeResultToNode(res, errOut, isHead)
+  writeResultToNode(res, errOut, isHead, getClosing())
 }
 
 export async function startNodeServer(
@@ -408,15 +440,52 @@ export async function startNodeServer(
 ): Promise<Server> {
   const maxBodyBytes = listenOpts.maxBodyBytes ?? options.maxBodyBytes
   let inFlight = 0
-  const activeSockets = new Set<Socket>()
+  let closing = false
+  let closed = false
+  const getClosing = (): boolean => closing
+  const socketInFlight = new Map<Socket, number>()
 
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     inFlight++
+    const sock = req.socket
+    if (sock) {
+      if (!socketInFlight.has(sock)) {
+        sock.once('close', () => {
+          socketInFlight.delete(sock)
+        })
+      }
+      socketInFlight.set(sock, (socketInFlight.get(sock) ?? 0) + 1)
+    }
+
     let finished = false
     const onDone = (): void => {
       if (finished) return
       finished = true
       inFlight--
+      if (sock) {
+        const prev = socketInFlight.get(sock) ?? 0
+        const nextCount = prev > 0 ? prev - 1 : 0
+        if (socketInFlight.has(sock)) {
+          socketInFlight.set(sock, nextCount)
+        }
+        if (closing && nextCount === 0 && !sock.destroyed) {
+          // Defer one turn so node:http finishes detaching ServerResponse from socket.
+          setImmediate(() => {
+            if (closing && !closed) {
+              server.closeIdleConnections?.()
+              if ((socketInFlight.get(sock) ?? 0) === 0 && !sock.destroyed) {
+                sock.end()
+              }
+            }
+          })
+        }
+      } else if (closing && inFlight === 0) {
+        setImmediate(() => {
+          if (closing && !closed) {
+            server.closeIdleConnections?.()
+          }
+        })
+      }
     }
     res.once('finish', onDone)
     res.once('close', onDone)
@@ -451,14 +520,14 @@ export async function startNodeServer(
         const out = matched.handler(ctx)
         if (out instanceof Promise) {
           out.then(
-            (resolved) => writeResultToNode(res, resolved, isHead),
-            (err) => handleNodeError(err, ctx, res, isHead, options),
+            (resolved) => writeResultToNode(res, resolved, isHead, closing),
+            (err) => handleNodeError(err, ctx, res, isHead, options, getClosing),
           )
         } else {
-          writeResultToNode(res, out, isHead)
+          writeResultToNode(res, out, isHead, closing)
         }
       } catch (err) {
-        handleNodeError(err, ctx, res, isHead, options)
+        handleNodeError(err, ctx, res, isHead, options, getClosing)
       }
       return
     }
@@ -475,7 +544,7 @@ export async function startNodeServer(
     )
 
     if (matched.kind === 'method_not_allowed') {
-      handleNodeError(methodNotAllowed(matched.allowed), ctx, res, isHead, options)
+      handleNodeError(methodNotAllowed(matched.allowed), ctx, res, isHead, options, getClosing)
       return
     }
 
@@ -483,22 +552,24 @@ export async function startNodeServer(
       const out = options.notFound(ctx)
       if (out instanceof Promise) {
         out.then(
-          (resolved) => writeResultToNode(res, normalizeResult(ctx, resolved), isHead),
-          (err) => handleNodeError(err, ctx, res, isHead, options),
+          (resolved) => writeResultToNode(res, normalizeResult(ctx, resolved), isHead, closing),
+          (err) => handleNodeError(err, ctx, res, isHead, options, getClosing),
         )
       } else {
-        writeResultToNode(res, normalizeResult(ctx, out), isHead)
+        writeResultToNode(res, normalizeResult(ctx, out), isHead, closing)
       }
     } catch (err) {
-      handleNodeError(err, ctx, res, isHead, options)
+      handleNodeError(err, ctx, res, isHead, options, getClosing)
     }
   })
 
   server.on('connection', (socket: Socket) => {
-    activeSockets.add(socket)
-    socket.once('close', () => {
-      activeSockets.delete(socket)
-    })
+    if (!socketInFlight.has(socket)) {
+      socketInFlight.set(socket, 0)
+      socket.once('close', () => {
+        socketInFlight.delete(socket)
+      })
+    }
   })
 
   if (listenOpts.keepAliveTimeoutMs !== undefined) {
@@ -529,13 +600,13 @@ export async function startNodeServer(
       const displayHost = hostname === '0.0.0.0' || hostname === '::' ? '127.0.0.1' : hostname
 
       let closingPromise: Promise<void> | null = null
-      let closed = false
       const forceTerminate = (): void => {
+        closing = true
         server.closeAllConnections?.()
-        for (const sock of activeSockets) {
+        for (const sock of socketInFlight.keys()) {
           sock.destroy()
         }
-        activeSockets.clear()
+        socketInFlight.clear()
       }
 
       resolve({
@@ -558,6 +629,7 @@ export async function startNodeServer(
             return closingPromise
           }
 
+          closing = true
           closingPromise = new Promise<void>((resClose, rejClose) => {
             if (!server.listening) {
               closed = true
@@ -585,6 +657,11 @@ export async function startNodeServer(
               forceTerminate()
             } else {
               server.closeIdleConnections?.()
+              for (const [sock, count] of socketInFlight) {
+                if (count === 0 && !sock.destroyed) {
+                  sock.destroy()
+                }
+              }
               if (timeoutMs >= 0 && Number.isFinite(timeoutMs)) {
                 timer = setTimeout(() => {
                   forceTerminate()

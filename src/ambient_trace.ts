@@ -8,12 +8,16 @@ export interface AmbientTrace {
   readonly requestId: string
 }
 
-type AmbientTraceProvider = () => AmbientTrace | undefined
+export type AmbientTraceProvider = () => AmbientTrace | undefined
 
 const AMBIENT_TRACE_PROVIDER_SYMBOL = Symbol.for('microdose.ambientTraceProvider')
 
 interface GlobalWithAmbientTrace {
   [AMBIENT_TRACE_PROVIDER_SYMBOL]?: AmbientTraceProvider
+}
+
+export function getAmbientTraceProvider(): AmbientTraceProvider | undefined {
+  return (globalThis as GlobalWithAmbientTrace)[AMBIENT_TRACE_PROVIDER_SYMBOL]
 }
 
 export function setAmbientTraceProvider(provider: AmbientTraceProvider | undefined): void {

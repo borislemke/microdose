@@ -251,12 +251,21 @@ describe('Phase 1 — Server Hardening, Graceful Drain, ctx.signal & RFC 9457', 
           'concurrent server.close() must also wait for in-flight request',
         )
 
+        const drainStart = Date.now()
         releaseSlow()
         const slowRes = await slowFetch
         assert.equal(slowRes.status, 200)
+        if (runtime === 'node') {
+          assert.equal(slowRes.headers.get('connection'), 'close')
+        }
         assert.equal(await slowRes.text(), 'finished')
 
         await Promise.all([closePromise1, closePromise2])
+        const drainElapsed = Date.now() - drainStart
+        assert.ok(
+          drainElapsed < 1_000,
+          `expected graceful drain after last response < 1000ms, got ${drainElapsed}ms`,
+        )
         assert.equal(close1Resolved, true)
         assert.equal(close2Resolved, true)
         assert.equal(server.inFlight, 0)

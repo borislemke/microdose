@@ -57,7 +57,6 @@ async function executeSingleCheck(spec: ReadinessCheck): Promise<ProbeCheckResul
       controller.abort(err)
       reject(err)
     }, timeoutMs)
-    timer.unref?.()
   })
 
   try {

@@ -25,7 +25,6 @@ export function timeout(options: TimeoutOptions): Middleware {
         controller.abort(err)
         reject(err)
       }, ms)
-      timer.unref?.()
     })
 
     const downstream = next()

@@ -1,5 +1,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { type AmbientTrace, setAmbientTraceProvider } from './ambient_trace.js'
+import {
+  type AmbientTrace,
+  getAmbientTraceProvider,
+  setAmbientTraceProvider,
+} from './ambient_trace.js'
 import { type Context, type Payload, isPayload, setPayloadHeader } from './context.js'
 import type { Middleware, NextFunction } from './middleware.js'
 
@@ -31,12 +35,11 @@ const TRACEPARENT_V00_RE = /^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$/
 const TRACEPARENT_FUTURE_RE = /^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})(?:-.*)?$/
 
 const traceStorage = new AsyncLocalStorage<TraceContext>()
-let ambientRegistered = false
+const traceStorageProvider = (): AmbientTrace | undefined => traceStorage.getStore()
 
 function ensureAmbientRegistered(): void {
-  if (!ambientRegistered) {
-    ambientRegistered = true
-    setAmbientTraceProvider(() => traceStorage.getStore())
+  if (getAmbientTraceProvider() === undefined) {
+    setAmbientTraceProvider(traceStorageProvider)
   }
 }
 
@@ -130,6 +133,7 @@ export function traceContext(options?: TraceContextOptions): Middleware {
   const echoHeaders = options?.echoHeaders ?? true
 
   return (ctx: Context, next: NextFunction): Promise<Payload | Response> => {
+    ensureAmbientRegistered()
     const parsed = parseTraceparent(ctx.getLower('traceparent'))
     const traceId = parsed ? parsed.traceId : generateTraceId()
     const spanId = generateSpanId()

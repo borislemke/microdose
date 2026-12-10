@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { describe, it } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { setAmbientTraceProvider } from '../src/ambient_trace.js'
+import { getAmbientTraceProvider, setAmbientTraceProvider } from '../src/ambient_trace.js'
 import {
   type FetchLike,
   ServiceClientError,
@@ -165,6 +165,7 @@ describe('Phase 2 — Typed RPC Client (microdose/client)', () => {
     // Register ambient trace context and verify automatic child-span W3C traceparent forwarding
     const parentTraceId = '4bf92f3577b34da6a3ce929d0e0e4736'
     const parentSpanId = '00f067aa0ba902b7'
+    const previousProvider = getAmbientTraceProvider()
     setAmbientTraceProvider(() => ({
       traceId: parentTraceId,
       spanId: parentSpanId,
@@ -186,7 +187,7 @@ describe('Phase 2 — Typed RPC Client (microdose/client)', () => {
       assert.equal(childSpan?.length, 16)
       assert.notEqual(childSpan, parentSpanId, 'downstream RPC must mint a fresh child span ID')
     } finally {
-      setAmbientTraceProvider(undefined)
+      setAmbientTraceProvider(previousProvider)
     }
 
     const removed = await client.remove({ params: { id: '1' } })
